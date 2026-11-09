@@ -24568,7 +24568,7 @@ import { fileURLToPath } from "node:url";
 // src/hub.ts
 import http from "node:http";
 import { readdirSync, readFileSync, existsSync, statSync, createReadStream, watch } from "node:fs";
-import { join, normalize, extname, dirname, basename, resolve } from "node:path";
+import { join, normalize, extname, dirname, basename, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
 
 // node_modules/ws/wrapper.mjs
@@ -24612,8 +24612,15 @@ var isErrorCode = (x) => typeof x === "string" && ERROR_CODES.includes(x);
 // src/hub.ts
 var HUB_NAME = "nga-figma-bridge";
 var fail = (code, message) => ({ ok: false, error: { code, message } });
-var CORS = { "access-control-allow-origin": "*", "access-control-allow-headers": "content-type", "access-control-allow-methods": "GET,POST,OPTIONS" };
+var CORS = { "access-control-allow-origin": "null", "access-control-allow-headers": "content-type", "access-control-allow-methods": "GET,POST,OPTIONS" };
 var TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif", ".svg": "image/svg+xml", ".ttf": "font/ttf", ".otf": "font/otf", ".woff": "font/woff", ".woff2": "font/woff2", ".json": "application/json" };
+var LOCAL_HOSTNAMES = ["127.0.0.1", "localhost"];
+var surfaceOf = (pathname) => pathname === "/plugin" || pathname.startsWith("/files/") ? "plugin" : "control";
+function isRequestAllowed(surface, origin, host) {
+  if (!host || !LOCAL_HOSTNAMES.includes(host.split(":")[0]))
+    return false;
+  return origin === undefined || surface === "plugin" && origin === "null";
+}
 
 class OwnerHub {
   o;
@@ -24632,7 +24639,7 @@ class OwnerHub {
   attach() {
     const wss = new import_websocket_server.default({ noServer: true, maxPayload: 256 * 1024 * 1024 });
     this.server.on("upgrade", (req, sock, head) => {
-      if (!req.url?.startsWith("/plugin"))
+      if (!req.url?.startsWith("/plugin") || !isRequestAllowed("plugin", req.headers.origin, req.headers.host))
         return sock.destroy();
       wss.handleUpgrade(req, sock, head, (ws) => this.onPlugin(ws));
     });
@@ -24752,6 +24759,10 @@ class OwnerHub {
   }
   async onHttp(req, res) {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (!isRequestAllowed(surfaceOf(url.pathname), req.headers.origin, req.headers.host)) {
+      res.writeHead(403);
+      return res.end("forbidden");
+    }
     if (req.method === "OPTIONS") {
       res.writeHead(204, CORS);
       return res.end();
@@ -24795,8 +24806,9 @@ class OwnerHub {
       res.writeHead(404, CORS);
       return res.end("no root");
     }
-    const p = normalize(join(base, sub));
-    if (!p.startsWith(normalize(base))) {
+    const baseDir = resolve(base);
+    const p = normalize(join(baseDir, sub));
+    if (!p.startsWith(baseDir + sep)) {
       res.writeHead(403, CORS);
       return res.end("forbidden");
     }

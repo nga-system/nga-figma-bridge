@@ -3,7 +3,7 @@
 // If the port is already owned by another NGA hub (another Claude session), we become a relay client.
 import http from "node:http";
 import { readdirSync, readFileSync, existsSync, statSync, createReadStream, watch } from "node:fs";
-import { join, normalize, extname, dirname, basename, resolve } from "node:path";
+import { join, normalize, extname, dirname, basename, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { WebSocketServer, type WebSocket } from "ws";
 import { HTTP_STATUS, PROTOCOL_VERSION, ERROR_CODES, isErrorCode, type ErrorCode, type FromPlugin, type ToPlugin, type WireResult } from "./protocol";
@@ -19,8 +19,19 @@ export interface Bridge {
   reload(): Promise<void>;
 }
 const fail = (code: ErrorCode, message: string): WireResult => ({ ok: false, error: { code, message } });
-const CORS = { "access-control-allow-origin": "*", "access-control-allow-headers": "content-type", "access-control-allow-methods": "GET,POST,OPTIONS" };
+const CORS = { "access-control-allow-origin": "null", "access-control-allow-headers": "content-type", "access-control-allow-methods": "GET,POST,OPTIONS" };
 const TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif", ".svg": "image/svg+xml", ".ttf": "font/ttf", ".otf": "font/otf", ".woff": "font/woff", ".woff2": "font/woff2", ".json": "application/json" };
+
+// Web pages can reach 127.0.0.1, so every request passes this one check before it does anything.
+// Control routes come from local tools (no Origin). The plugin UI is a null-origin iframe, so it only gets /plugin and /files.
+// Host blocks DNS rebinding: a rebound page sends a same-origin GET with no Origin, but its Host is the attacker domain.
+type HubSurface = "control" | "plugin";
+const LOCAL_HOSTNAMES = ["127.0.0.1", "localhost"];
+const surfaceOf = (pathname: string): HubSurface => (pathname === "/plugin" || pathname.startsWith("/files/") ? "plugin" : "control");
+function isRequestAllowed(surface: HubSurface, origin: string | undefined, host: string | undefined): boolean {
+  if (!host || !LOCAL_HOSTNAMES.includes(host.split(":")[0])) return false;
+  return origin === undefined || (surface === "plugin" && origin === "null");
+}
 
 type Job = { id: string; cmd: string; startedAt: number; progress?: { done: number; total: number; label?: string }; resolve: (r: WireResult) => void; timer: NodeJS.Timeout };
 
@@ -37,7 +48,7 @@ class OwnerHub implements Bridge {
   attach() {
     const wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 * 1024 });
     this.server.on("upgrade", (req, sock, head) => {
-      if (!req.url?.startsWith("/plugin")) return sock.destroy();
+      if (!req.url?.startsWith("/plugin") || !isRequestAllowed("plugin", req.headers.origin, req.headers.host)) return sock.destroy();
       wss.handleUpgrade(req, sock, head, (ws) => this.onPlugin(ws));
     });
     this.server.on("request", (req, res) => this.onHttp(req, res).catch((e) => { res.writeHead(500, CORS); res.end(String(e)); }));
@@ -114,6 +125,7 @@ class OwnerHub implements Bridge {
   private async body(req: http.IncomingMessage) { const chunks: Buffer[] = []; for await (const c of req) chunks.push(c as Buffer); return Buffer.concat(chunks).toString("utf8"); }
   private async onHttp(req: http.IncomingMessage, res: http.ServerResponse) {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (!isRequestAllowed(surfaceOf(url.pathname), req.headers.origin, req.headers.host)) { res.writeHead(403); return res.end("forbidden"); }
     if (req.method === "OPTIONS") { res.writeHead(204, CORS); return res.end(); }
     if (url.pathname === "/rpc" && req.method === "POST") {
       let b: any; try { b = JSON.parse(await this.body(req)); } catch { return this.json(res, fail("INVALID_INPUT", "body must be JSON"), 400); }
@@ -135,8 +147,9 @@ class OwnerHub implements Bridge {
     const m = /^m\/([0-9a-f]{12})\/(.*)$/.exec(rel);
     if (m) { base = this.mounts.get(m[1]); sub = m[2]; } else base = this.o.root;
     if (!base) { res.writeHead(404, CORS); return res.end("no root"); }
-    const p = normalize(join(base, sub));
-    if (!p.startsWith(normalize(base))) { res.writeHead(403, CORS); return res.end("forbidden"); }
+    const baseDir = resolve(base);
+    const p = normalize(join(baseDir, sub));
+    if (!p.startsWith(baseDir + sep)) { res.writeHead(403, CORS); return res.end("forbidden"); }
     if (!existsSync(p) || !statSync(p).isFile()) { res.writeHead(404, CORS); return res.end("not found"); }
     res.writeHead(200, { "content-type": TYPES[extname(p).toLowerCase()] ?? "application/octet-stream", ...CORS });
     createReadStream(p).pipe(res);
