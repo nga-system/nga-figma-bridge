@@ -90,7 +90,14 @@ function connect() {
   setState(backoff > 500 ? 'reconnecting' : 'connecting');
   try { ws = new WebSocket(`ws://${SERVER}/plugin`); } catch (e) { return fail(); }
   ws.onopen = () => { opened = true; backoff = 500; setState('connected'); setJob(hello ? ver() : '대기 중', null); toMain({ type: 'uiReady' }); };
-  ws.onclose = () => { ws = null; if (!wanted) return setState('idle'); fail(opened); };
+  ws.onclose = (ev) => {
+    ws = null;
+    if (!wanted) return setState('idle');
+    // 4000 = the hub accepted a newer plugin connection (another Figma tab/window). Reconnecting here
+    // would kick that one off, and the two would steal the socket from each other forever. Stand down.
+    if (ev.code === 4000) { wanted = false; backoff = 500; setState('error', '다른 Figma 창이 연결 중입니다'); $('connect').textContent = '여기서 연결'; return; }
+    fail(opened);
+  };
   ws.onerror = () => {};
   ws.onmessage = (ev) => {
     let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
