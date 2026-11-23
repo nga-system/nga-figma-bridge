@@ -40,6 +40,7 @@ Claude Code starts the hub automatically. Nothing else to run when Figma is on t
 
 - Pages named in `NGA_PROTECTED` (default none) are read-only. Writes fail with `PAGE_PROTECTED`. Do not work around it.
 - `figma_exec` bypasses the guard. Never use it to write near a protected page.
+- The plugin runs with `documentAccess: dynamic-page`. In `figma_exec` use only the async APIs: `await node.getMainComponentAsync()` (or `ctx.mainOf(node)`), `getInstancesAsync()`, `figma.getNodeByIdAsync()`, `figma.setCurrentPageAsync()`. The sync ones (`node.mainComponent`, `figma.getNodeById`, `figma.currentPage = p`) make Figma show a "Plugin error" toast, so `exec` refuses them with `INVALID_INPUT` before they run.
 - Group many small edits into one `figma_command` `batch` call: `{"cmd":"batch","args":{"ops":[{"cmd":"rename","args":{...}}]}}`.
 - Long jobs (`html`, `audit`, `tokens.apply`) default to a 10-minute timeout. `TIMEOUT` means the hub stopped waiting, not that Figma stopped; check `figma_status` jobs before retrying.
 - After any visual change, verify with `figma_screenshot`.

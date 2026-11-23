@@ -119,6 +119,7 @@ DesignAgent mapping:
   - A flex container becomes auto-layout when it has no margins and no per-child `align-self`. Otherwise its children get absolute coordinates.
 - The hub only accepts requests whose Host is `127.0.0.1` or `localhost`. Control routes (`/rpc`, `/status`, `/reload`, `/mount`) reject any request with an `Origin` header. `/plugin` and `/files` also allow `Origin: null`, which is the plugin UI.
 - `exec` can bypass the protected-page guard. Use the dedicated commands for anything that touches the original.
+- `exec` refuses synchronous Figma APIs that `documentAccess: dynamic-page` forbids (`node.mainComponent`, `figma.getNodeById`, `figma.currentPage = …` and others). Use their `*Async` forms. Figma would otherwise show a "Plugin error" toast. Pass `lint:false` for a false positive.
 
 ## Edit → apply
 

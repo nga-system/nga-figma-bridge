@@ -40,7 +40,7 @@ function paintsOut(paints) {
   });
 }
 
-function specOf(n, depth) {
+async function specOf(n, depth) {
   const s = box(n);
   if (n.visible === false) s.visible = false;
   if ('fills' in n) s.fills = paintsOut(n.fills);
@@ -63,11 +63,15 @@ function specOf(n, depth) {
     };
   }
   if (n.boundVariables && Object.keys(n.boundVariables).length) s.bound = Object.keys(n.boundVariables);
-  if (n.type === 'INSTANCE') s.instance = true;
+  if (n.type === 'INSTANCE') {
+    s.instance = true;
+    const m = await n.getMainComponentAsync();
+    if (m) s.mainComponent = { id: m.id, name: m.name, set: m.parent && m.parent.type === 'COMPONENT_SET' ? m.parent.name : null };
+  }
   if (n.type === 'COMPONENT') s.component = true;
   if ('children' in n) {
     if (depth === 0) s.childCount = n.children.length;
-    else s.children = n.children.map((c) => specOf(c, depth - 1));
+    else { s.children = []; for (const c of n.children) s.children.push(await specOf(c, depth - 1)); }
   }
   return s;
 }
@@ -75,7 +79,7 @@ function specOf(n, depth) {
 // node tree; depth -1 = full
 H.register('spec', async (a) => {
   const n = await ctx.node(a.id);
-  return specOf(n, a.depth == null ? -1 : a.depth);
+  return await specOf(n, a.depth == null ? -1 : a.depth);
 });
 
 H.register('select', async (a) => {

@@ -218,7 +218,7 @@ function paintsOut(paints) {
   });
 }
 
-function specOf(n, depth) {
+async function specOf(n, depth) {
   const s = box(n);
   if (n.visible === false) s.visible = false;
   if ('fills' in n) s.fills = paintsOut(n.fills);
@@ -241,11 +241,15 @@ function specOf(n, depth) {
     };
   }
   if (n.boundVariables && Object.keys(n.boundVariables).length) s.bound = Object.keys(n.boundVariables);
-  if (n.type === 'INSTANCE') s.instance = true;
+  if (n.type === 'INSTANCE') {
+    s.instance = true;
+    const m = await n.getMainComponentAsync();
+    if (m) s.mainComponent = { id: m.id, name: m.name, set: m.parent && m.parent.type === 'COMPONENT_SET' ? m.parent.name : null };
+  }
   if (n.type === 'COMPONENT') s.component = true;
   if ('children' in n) {
     if (depth === 0) s.childCount = n.children.length;
-    else s.children = n.children.map((c) => specOf(c, depth - 1));
+    else { s.children = []; for (const c of n.children) s.children.push(await specOf(c, depth - 1)); }
   }
   return s;
 }
@@ -253,7 +257,7 @@ function specOf(n, depth) {
 // node tree; depth -1 = full
 H.register('spec', async (a) => {
   const n = await ctx.node(a.id);
-  return specOf(n, a.depth == null ? -1 : a.depth);
+  return await specOf(n, a.depth == null ? -1 : a.depth);
 });
 
 H.register('select', async (a) => {
@@ -309,6 +313,74 @@ H.register('audit', async (a) => {
   }
   const sum = (k) => rows.reduce((s, r) => s + r[k], 0);
   return { frames: rows.length, texts: sum('texts'), rawColors: sum('rawColors'), textOverflow: sum('textOverflow'), rows };
+});
+
+})(H, ctx, figma);
+
+// ---- handlers/05-exec.js ----
+(function (H, ctx, figma) {
+// exec with a dynamic-page guard + async helpers.
+// The plugin runs with documentAccess "dynamic-page". In that mode Figma throws on the
+// old synchronous APIs (node.mainComponent, figma.getNodeById, ...) and also shows a red
+// "Plugin error" toast to the user even when the script catches the error. So exec checks
+// the code first and refuses those calls before anything reaches the Figma API.
+// Overrides the built-in exec from core.js; core's copy stays as the fallback when a hot reload fails.
+
+const SYNC_APIS = [
+  [/\.mainComponent\b(?!\s*=[^=])/, 'node.mainComponent', 'await node.getMainComponentAsync()  (or await ctx.mainOf(node))'],
+  [/\.instances\b(?!\s*=[^=])/, 'component.instances', 'await component.getInstancesAsync()  (or await ctx.instancesOf(component))'],
+  [/figma\.getNodeById\s*\(/, 'figma.getNodeById()', 'await figma.getNodeByIdAsync(id)'],
+  [/figma\.getStyleById\s*\(/, 'figma.getStyleById()', 'await figma.getStyleByIdAsync(id)'],
+  [/figma\.getLocal(Paint|Text|Effect|Grid)Styles\s*\(/, 'figma.getLocal*Styles()', 'await figma.getLocal*StylesAsync()'],
+  [/figma\.variables\.getVariableById\s*\(/, 'figma.variables.getVariableById()', 'await figma.variables.getVariableByIdAsync(id)'],
+  [/figma\.variables\.getVariableCollectionById\s*\(/, 'figma.variables.getVariableCollectionById()', 'await figma.variables.getVariableCollectionByIdAsync(id)'],
+  [/figma\.variables\.getLocalVariables\s*\(/, 'figma.variables.getLocalVariables()', 'await figma.variables.getLocalVariablesAsync()'],
+  [/figma\.variables\.getLocalVariableCollections\s*\(/, 'figma.variables.getLocalVariableCollections()', 'await figma.variables.getLocalVariableCollectionsAsync()'],
+  [/figma\.currentPage\s*=[^=]/, 'figma.currentPage = page', 'await figma.setCurrentPageAsync(page)'],
+  [/\.(fill|stroke|effect|grid|text)StyleId\s*=[^=]/, 'node.*StyleId = id', 'await node.set*StyleIdAsync(id)'],
+  [/\.backgroundStyleId\s*=[^=]/, 'node.backgroundStyleId = id', 'await node.setFillStyleIdAsync(id)'],
+];
+
+// drop comments and string/template literal bodies so text that only mentions an API does not trip the check
+function stripCode(src) {
+  return src
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/(^|[^:\\])\/\/.*$/gm, '$1')
+    .replace(/'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"/g, '""')
+    .replace(/`(?:\\.|[^`\\])*`/g, '""');
+}
+
+function lintExec(code) {
+  const body = stripCode(code);
+  const hits = [];
+  for (const [re, api, use] of SYNC_APIS) {
+    const m = re.exec(body);
+    if (!m) continue;
+    const line = body.slice(0, m.index).split('\n').length;
+    hits.push(`line ${line}: ${api} → ${use}`);
+  }
+  return hits;
+}
+ctx.lintExec = lintExec;
+
+ctx.mainOf = async (node) => (node && node.type === 'INSTANCE' ? await node.getMainComponentAsync() : null);
+ctx.instancesOf = async (comp) => (comp && comp.type === 'COMPONENT' ? await comp.getInstancesAsync() : []);
+
+H.register('exec', async (a) => {
+  if (typeof a.code !== 'string') ctx.fail('INVALID_INPUT', 'code: string required (async function body)');
+  if (a.lint !== false) {
+    const hits = lintExec(a.code);
+    if (hits.length) ctx.fail('INVALID_INPUT', 'exec refused: synchronous Figma API is blocked under documentAccess "dynamic-page" (Figma would show a "Plugin error" toast). Use the async form:\n' + hits.join('\n') + '\nPass lint:false only if the match is a false positive.');
+  }
+  let fn;
+  try { fn = new Function('figma', 'ctx', 'args', `return (async () => {\n${a.code}\n})();`); }
+  catch (e) { ctx.fail('EXEC_UNSUPPORTED', 'this Figma sandbox does not allow new Function: ' + (e && e.message || e)); }
+  try { return await fn(figma, ctx, a.args || {}); }
+  catch (e) {
+    const msg = String((e && e.message) || e);
+    if (/documentAccess: dynamic-page/.test(msg)) ctx.fail('INVALID_INPUT', msg + ' — use the *Async API (see exec lint list)');
+    throw e;
+  }
 });
 
 })(H, ctx, figma);
