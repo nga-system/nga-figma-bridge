@@ -43,7 +43,18 @@ Claude Code starts the hub automatically. Nothing else to run when Figma is on t
 - The plugin runs with `documentAccess: dynamic-page`. In `figma_exec` use only the async APIs: `await node.getMainComponentAsync()` (or `ctx.mainOf(node)`), `getInstancesAsync()`, `figma.getNodeByIdAsync()`, `figma.setCurrentPageAsync()`. The sync ones (`node.mainComponent`, `figma.getNodeById`, `figma.currentPage = p`) make Figma show a "Plugin error" toast, so `exec` refuses them with `INVALID_INPUT` before they run.
 - Group many small edits into one `figma_command` `batch` call: `{"cmd":"batch","args":{"ops":[{"cmd":"rename","args":{...}}]}}`.
 - Long jobs (`html`, `audit`, `tokens.apply`) default to a 10-minute timeout. `TIMEOUT` means the hub stopped waiting, not that Figma stopped; check `figma_status` jobs before retrying.
-- After any visual change, verify with `figma_screenshot`.
+- After any visual change, verify with `figma_screenshot`. Crop or zoom to the changed node; a full-page shot hides edge-level defects.
+
+## Design work in Figma
+
+Recurring corrections from the user's design sessions (2026-11 ~ 12). Check these before reporting a frame as done.
+
+- **Figma first, web on request.** When a design exists in both Figma and code, edit Figma only. Port to the web build when the user says so.
+- **Edit the main component, not the instance.** Before fixing a style that repeats, check whether the node is an instance (`figma_spec` type, `ctx.mainOf(node)`). Fix the main component once. Detached copies on design pages that should be instances are a finding: list them and swap with `instance.swapIn`.
+- **Nothing important is clipped.** People in photos keep their whole face (prefer chest-up crops). Children that overflow a frame are either clipped on purpose or resized; run `figma_audit` for text overflow and fix every hit.
+- **Text on dark fills uses a light text style or variable.** A dark component with dark text means the text is not bound to the theme; bind it rather than recoloring by hand.
+- **Real brand assets only.** Third-party logos (Kakao, Naver, partners) come from the owner's official BI page via web search. Logos are SVG; replace raster logos that show jagged edges.
+- **Visual rules live in `khan-ai-design`.** Spacing, centering, icon backgrounds, shadows and radii follow its `layout` and `ui-polish` skills.
 
 ## Error codes
 
