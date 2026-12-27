@@ -2,7 +2,7 @@
 // Owns: RPC dispatch (one job at a time), write guard for protected pages, UI round-trips,
 // and hot-reload of command handlers (handlers/*.js are bundled into code.js and, when the
 // sandbox allows `new Function`, replaced live by the server without reopening the plugin).
-const VERSION = '0.2.1';
+const VERSION = '0.3.0';
 const PROTOCOL = 1;
 const ERROR_CODES = ['INVALID_INPUT', 'UNKNOWN_COMMAND', 'NOT_FOUND', 'PAGE_PROTECTED', 'PLUGIN_OFFLINE', 'TIMEOUT', 'EXEC_UNSUPPORTED', 'FONT_MISSING', 'UI_FAILED', 'INTERNAL'];
 
@@ -167,6 +167,9 @@ figma.ui.onmessage = (m) => {
     if (m.ok) p.resolve(m.data); else p.reject(new BridgeError('UI_FAILED', m.error || 'ui task failed'));
     return;
   }
+  // remember whether the user left the bridge connected, so a plugin reload picks up where it was
+  if (m.type === 'uiLoaded') { figma.clientStorage.getAsync('autoConnect').then((on) => { if (on) figma.ui.postMessage({ type: 'autoConnect' }); }).catch(() => {}); return; }
+  if (m.type === 'autoConnect') { figma.clientStorage.setAsync('autoConnect', !!m.on).catch(() => {}); return; }
   if (m.type === 'uiReady') {
     figma.ui.postMessage({ type: 'hello', version: VERSION, protocol: PROTOCOL, evalSupported, page: figma.currentPage.name, errorCodes: ERROR_CODES });
   }

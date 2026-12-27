@@ -6,7 +6,7 @@
 //   { k:'frame'|'text'|'image'|'svg', name, x, y, w, h, abs?, opacity?,
 //     fills?:[{t:'solid',c}|{t:'image',url,fit}|{t:'linear',angle,stops:[{c,p}]}],
 //     radius?:[tl,tr,br,bl], stroke?:{c,w}, shadow?:{x,y,blur,spread,c}, clip?,
-//     layout?:{dir:'H'|'V',gap,rowGap,pad:[t,r,b,l],primary,counter,wrap}, children?,
+//     layout?:{dir:'H'|'V',gap,crossGap,pad:[t,r,b,l],primary,counter,wrap}, children?,
 //     text?:{chars, runs:[{s,e,family,weight,italic,size,c,ls,lh,deco}], align, upper, autoResize},
 //     image?:{url, fit}, svg? }   colors c = {r,g,b,a} in 0..1
 
@@ -134,7 +134,7 @@ H.register('html', async (a, c) => {
         [node.paddingTop, node.paddingRight, node.paddingBottom, node.paddingLeft] = L.pad || [0, 0, 0, 0];
         node.primaryAxisAlignItems = L.primary || 'MIN';
         node.counterAxisAlignItems = L.counter || 'MIN';
-        if (L.wrap && L.dir === 'H') { node.layoutWrap = 'WRAP'; node.counterAxisSpacing = L.rowGap || 0; }
+        if (L.wrap) { node.layoutWrap = 'WRAP'; node.counterAxisSpacing = L.crossGap || 0; }
       }
       node.resize(Math.max(0.01, n.w), Math.max(0.01, n.h));
     }

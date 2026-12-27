@@ -142,7 +142,7 @@ function extractLayout(rid) {
       if (!/flex/.test(cs.display)) return null;
       if (/reverse/.test(cs.flexDirection)) return null;
       const dir = cs.flexDirection.startsWith('column') ? 'V' : 'H';
-      const primary = { 'flex-start': 'MIN', start: 'MIN', normal: 'MIN', left: 'MIN', center: 'CENTER', 'flex-end': 'MAX', end: 'MAX', right: 'MAX', 'space-between': 'SPACE_BETWEEN' }[cs.justifyContent];
+      const primary = { 'flex-start': 'MIN', start: 'MIN', normal: 'MIN', left: 'MIN', center: 'CENTER', 'flex-end': 'MAX', end: 'MAX', right: 'MAX', 'space-between': 'SPACE_BETWEEN', 'space-around': 'SPACE_AROUND', 'space-evenly': 'SPACE_EVENLY' }[cs.justifyContent];
       const counter = { 'flex-start': 'MIN', start: 'MIN', normal: 'MIN', stretch: 'MIN', center: 'CENTER', 'flex-end': 'MAX', end: 'MAX', baseline: 'BASELINE' }[cs.alignItems];
       if (!primary || !counter) return null;
       for (const k of el.childNodes) if (k.nodeType === 3 && k.nodeValue.trim()) return null;
@@ -154,7 +154,7 @@ function extractLayout(rid) {
         if (Math.abs(mm) > 0.5 || (kc.order && kc.order !== '0')) return null;
       }
       const gap = dir === 'H' ? px(cs.columnGap) : px(cs.rowGap);
-      return { dir, gap, rowGap: px(cs.rowGap), pad: [px(cs.paddingTop) + px(cs.borderTopWidth), px(cs.paddingRight) + px(cs.borderRightWidth), px(cs.paddingBottom) + px(cs.borderBottomWidth), px(cs.paddingLeft) + px(cs.borderLeftWidth)], primary, counter, wrap: cs.flexWrap === 'wrap' };
+      return { dir, gap, crossGap: dir === 'H' ? px(cs.rowGap) : px(cs.columnGap), pad: [px(cs.paddingTop) + px(cs.borderTopWidth), px(cs.paddingRight) + px(cs.borderRightWidth), px(cs.paddingBottom) + px(cs.borderBottomWidth), px(cs.paddingLeft) + px(cs.borderLeftWidth)], primary, counter, wrap: cs.flexWrap === 'wrap' };
     }
 
     function walk(el, prect) {

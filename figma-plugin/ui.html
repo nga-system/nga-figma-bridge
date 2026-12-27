@@ -89,13 +89,13 @@ function connect() {
   let opened = false;
   setState(backoff > 500 ? 'reconnecting' : 'connecting');
   try { ws = new WebSocket(`ws://${SERVER}/plugin`); } catch (e) { return fail(); }
-  ws.onopen = () => { opened = true; backoff = 500; setState('connected'); setJob(hello ? ver() : '대기 중', null); toMain({ type: 'uiReady' }); };
+  ws.onopen = () => { opened = true; backoff = 500; remember(true); setState('connected'); setJob(hello ? ver() : '대기 중', null); toMain({ type: 'uiReady' }); };
   ws.onclose = (ev) => {
     ws = null;
     if (!wanted) return setState('idle');
     // 4000 = the hub accepted a newer plugin connection (another Figma tab/window). Reconnecting here
     // would kick that one off, and the two would steal the socket from each other forever. Stand down.
-    if (ev.code === 4000) { wanted = false; backoff = 500; setState('error', '다른 Figma 창이 연결 중입니다'); $('connect').textContent = '여기서 연결'; return; }
+    if (ev.code === 4000) { wanted = false; remember(false); backoff = 500; setState('error', '다른 Figma 창이 연결 중입니다'); $('connect').textContent = '여기서 연결'; return; }
     fail(opened);
   };
   ws.onerror = () => {};
@@ -113,7 +113,8 @@ function fail(wasOpen) {
   retryTimer = setTimeout(connect, backoff);
   backoff = Math.min(backoff * 2, 10000);
 }
-function disconnect() { wanted = false; clearTimeout(retryTimer); backoff = 500; if (ws) ws.close(); else setState('idle'); }
+const remember = (on) => toMain({ type: 'autoConnect', on }); // read back on the next plugin start
+function disconnect() { wanted = false; remember(false); clearTimeout(retryTimer); backoff = 500; if (ws) ws.close(); else setState('idle'); }
 function send(m) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); }
 const ver = () => `대기 중 · v${hello.version}${hello.evalSupported ? ' · live' : ''}`;
 setInterval(() => send({ type: 'pong' }), 15000);
@@ -124,6 +125,7 @@ $('disconnect').onclick = disconnect;
 onmessage = async (ev) => {
   const m = ev.data && ev.data.pluginMessage;
   if (!m) return;
+  if (m.type === 'autoConnect') { if (!wanted) connect(); return; }
   if (m.type === 'hello') { hello = m; if (!busy) setJob(ver(), null); send(m); return; }
   if (m.type === 'progress') { setJob(`${m.label || '진행'} ${m.done}/${m.total}`, m.total ? Math.round(100 * m.done / m.total) : 0); send(m); return; }
   if (m.type === 'result') { busy = false; setJob(m.result.ok ? (hello ? ver() : '완료') : `오류 · ${m.result.error.code}`, null); send(m); return; }
@@ -214,6 +216,8 @@ const FX = { energy: 0.08, target: 0.08, busy: 0, busyTarget: 0 };
   }
   requestAnimationFrame(frame);
 })();
+
+toMain({ type: 'uiLoaded' });
 
 // ---------------- UI tasks ----------------
 const fileUrl = (p) => /^https?:/.test(p) ? p : `http://${SERVER}/files/${p.replace(/^\/+/, '')}`;
