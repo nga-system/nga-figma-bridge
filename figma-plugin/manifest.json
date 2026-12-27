@@ -1,6 +1,6 @@
 {
   "name": "NGA Figma Bridge",
-  "id": "nga-figma-bridge-local",
+  "id": "1701462444778221815",
   "api": "1.0.0",
   "main": "code.js",
   "ui": "ui.html",
@@ -17,6 +17,6 @@
       "http://localhost:7777",
       "ws://localhost:7777"
     ],
-    "reasoning": "Connects only to the local NGA Figma Bridge hub on this machine (started by Claude Code) so Claude can read and edit the open file. No data leaves your machine."
+    "reasoning": "Connects only to the local NGA Figma Bridge hub on this machine (started by Claude Code) so Claude Code can read and edit the open file. The plugin talks only to that local hub, and file content Claude reads is sent to Claude as part of your Claude Code session."
   }
 }

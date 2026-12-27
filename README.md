@@ -8,7 +8,7 @@ Claude Code ── stdio ──> mcp/server.js  (hub on 127.0.0.1:7777, started 
           Figma desktop: NGA Figma Bridge plugin (keep the window open)
 ```
 
-No server to run by hand. Claude Code starts `mcp/server.js` from `.mcp.json` when a session opens.
+No server to run by hand. Claude Code starts `mcp/server.js` from `.claude-plugin/plugin.json` when a session opens.
 
 ## Why it exists
 

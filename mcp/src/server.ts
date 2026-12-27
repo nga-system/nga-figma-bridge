@@ -1,4 +1,4 @@
-// NGA Figma Bridge — MCP stdio server (Claude Code launches it from .mcp.json; no manual server needed).
+// NGA Figma Bridge — MCP stdio server (Claude Code launches it from .claude-plugin/plugin.json; no manual server needed).
 //   node mcp/server.js          MCP over stdio + hub on 127.0.0.1:7777 (relays if another session owns the port)
 //   node mcp/server.js serve    hub only (headless machine running Figma, reached through NGA_HUB / ssh -L)
 // env: NGA_PORT (7777) · NGA_PROTECTED (comma list of read-only page names, default none) · NGA_ROOT (static /files root) · NGA_HUB (remote hub URL)
@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { startBridge, fileForHtml } from "./hub";
 import type { WireResult } from "./protocol";
 
-const VERSION = "0.2.0";
+const VERSION = "0.2.1";
 const HERE = dirname(fileURLToPath(import.meta.url));
 // bundled: <root>/mcp/server.js · source: <root>/mcp/src/server.ts
 const ROOT = [resolve(HERE, ".."), resolve(HERE, "../..")].find((d) => existsSync(join(d, "handlers"))) ?? resolve(HERE, "..");

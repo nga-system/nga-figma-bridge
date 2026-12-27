@@ -1,6 +1,6 @@
 {
   "name": "nga-figma-bridge",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Drive Figma from Claude Code: read/edit nodes, render HTML into frames, variables and token presets, hot-reloadable commands. Pairs with the NGA Figma Bridge Figma plugin.",
   "author": {
     "name": "NextGenAI"
@@ -12,7 +12,12 @@
     "html-to-figma",
     "design-tokens"
   ],
-  "mcpServers": "./.mcp.json",
+  "mcpServers": {
+    "nga-figma-bridge": {
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/mcp/server.js"]
+    }
+  },
   "homepage": "https://github.com/nga-system/nga-figma-bridge",
   "repository": "https://github.com/nga-system/nga-figma-bridge",
   "license": "MIT"
