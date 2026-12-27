@@ -44,7 +44,7 @@ One-step install (Claude Code 2.1.275+):
 
 ## MCP tools
 
-`figma_status` `figma_pages` `figma_find` `figma_spec` `figma_screenshot` `figma_html` (file / url / html) `figma_audit` `figma_tokens_apply` `figma_command` (any command below) `figma_exec` `figma_reload_handlers`. Usage rules live in `skills/nga-figma-bridge/SKILL.md`.
+`figma_status` `figma_pages` `figma_find` `figma_spec` `figma_screenshot` `figma_html` (file / url / html) `figma_image` `figma_batch` `figma_audit` `figma_tokens_apply` `figma_command` (any command below) `figma_exec` `figma_reload_handlers`. Usage rules live in `skills/nga-figma-bridge/SKILL.md`.
 
 ## Figma on another machine
 
@@ -79,9 +79,9 @@ bun cli/fb.ts put ./site/new.html site/new.html          # upload a file under t
 
 | Area | Commands |
 |---|---|
-| Read | `ping` `pages` `page.set` `nodes` `find` `spec` `select` `selection` `screenshot` `audit` |
-| Edit | `resize` `move` `rename` `delete` `clone` `reparent` `radius` `fill` `stroke` `text` `autolayout` `frame` |
-| Components | `component.create` `instance.create` `instance.swapIn` |
+| Read | `ping` `pages` `page.set` `nodes` `find` `spec` `select` `selection` `screenshot` `screenshots` `audit` |
+| Edit | `resize` `move` `rename` `delete` `clone` `reparent` `radius` `fill` `stroke` `text` `text.create` `autolayout` `frame` `set` `style.apply` `image` |
+| Components | `component.create` `instance.create` `instance.swapIn` `instance.props` |
 | Variables | `vars.list` `vars.ensure` `vars.bind` `vars.mode` `tokens.values` `tokens.apply` `fit.textBoxes` |
 | Render | `html` |
 | Control | `batch` `exec` |
@@ -112,8 +112,10 @@ DesignAgent mapping:
 - `TIMEOUT` means the hub stopped waiting. The job may still be running in Figma, so check `status`.
 - The plugin runs one command at a time. A second command waits in the queue.
 
-## Limits (v0.2)
+## Limits (v0.3)
 
+- `spec` lists non-default values only, returns 300 nodes by default (`maxNodes`), and skips children of hidden nodes (`hidden: true` includes them). `bound` maps each field to its variable name.
+- `image` takes PNG, JPG and GIF up to 4096px per side.
 - `html`:
   - Not converted: `::before`/`::after` pseudo-elements, CSS `transform`, `grid` (placed with absolute coordinates), and inset shadows.
   - A flex container becomes auto-layout when it has no margins and no per-child `align-self`. Otherwise its children get absolute coordinates.
@@ -123,6 +125,8 @@ DesignAgent mapping:
 
 ## Edit → apply
 
+- `bun test` runs the handler logic against a fake `figma` (no Figma needed).
+- After the first **연결**, the plugin reconnects by itself when it is reopened or reloaded, until you press **연결 해제**.
 - `bun build.ts` rebuilds `figma-plugin/code.js` and `mcp/server.js` (commit both; users run the bundle, no `node_modules`).
 - `handlers/*.js`: the hub watches the folder and pushes changes live (remote: `./deploy.sh`).
 - `figma-plugin/core.js` · `ui.html` · `manifest.json`: rebuild, then close and reopen the plugin in Figma.

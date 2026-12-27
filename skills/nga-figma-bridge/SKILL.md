@@ -27,12 +27,14 @@ Claude Code starts the hub automatically. Nothing else to run when Figma is on t
 | Tool | Use for |
 |---|---|
 | `figma_status` | connection, plugin version, running jobs and progress |
-| `figma_pages` · `figma_find` · `figma_spec` | locate nodes; `spec` returns geometry, fills, text, auto-layout, bound variables |
-| `figma_screenshot` | see a node (returns the image; `out` also saves it) |
+| `figma_pages` · `figma_find` · `figma_spec` | locate nodes; `find` takes `parent` to search one subtree; `spec` reads several nodes with `ids` and returns geometry, paints, strokes, effects, text runs, auto-layout, sizing, constraints, style/variable names, component props |
+| `figma_screenshot` | see a node (returns the image; `out` also saves it). Several nodes: one call with `ids` (and `outDir`) |
+| `figma_batch` | many edits in one call; `$0.id` / `$name.id` reuse an earlier op's result |
+| `figma_image` | put local image files into nodes, new rectangles, or just register them for a hash |
 | `figma_html` | render a local `.html` file (`file`), a `url` or an `html` string into Figma. Use `replaceId` to redo a frame in place |
 | `figma_audit` | fonts in use, raw (unbound) colors, text overflow |
 | `figma_tokens_apply` | create and bind variables from a preset (`example` is bundled; pass a JSON path for your own) |
-| `figma_command` | every other command: `resize move rename delete clone reparent radius fill stroke text autolayout frame component.create instance.create instance.swapIn vars.list vars.ensure vars.bind vars.mode tokens.values fit.textBoxes batch select selection page.set nodes` |
+| `figma_command` | every other command: `resize move rename delete clone reparent radius fill stroke text autolayout frame text.create set style.apply component.create instance.create instance.swapIn instance.props vars.list vars.ensure vars.bind vars.mode tokens.values fit.textBoxes batch select selection page.set nodes` |
 | `figma_exec` | last resort JS in the plugin sandbox |
 | `figma_reload_handlers` | push edited `handlers/*.js` now |
 
@@ -41,7 +43,12 @@ Claude Code starts the hub automatically. Nothing else to run when Figma is on t
 - Pages named in `NGA_PROTECTED` (default none) are read-only. Writes fail with `PAGE_PROTECTED`. Do not work around it.
 - `figma_exec` bypasses the guard. Never use it to write near a protected page.
 - The plugin runs with `documentAccess: dynamic-page`. In `figma_exec` use only the async APIs: `await node.getMainComponentAsync()` (or `ctx.mainOf(node)`), `getInstancesAsync()`, `figma.getNodeByIdAsync()`, `figma.setCurrentPageAsync()`. The sync ones (`node.mainComponent`, `figma.getNodeById`, `figma.currentPage = p`) make Figma show a "Plugin error" toast, so `exec` refuses them with `INVALID_INPUT` before they run.
-- Group many small edits into one `figma_command` `batch` call: `{"cmd":"batch","args":{"ops":[{"cmd":"rename","args":{...}}]}}`.
+- Choose the cheapest tool: a dedicated tool → `figma_batch` → `figma_exec` only for what no command covers.
+- **Images:** `figma_image` with file paths, all in one call. Never paste base64 into `figma_exec`; each image would travel through the command and be parsed as source code.
+- **Reading:** `figma_spec` with `ids` and `fields` before writing a custom tree walker. A reply holds 300 nodes by default; when it says `truncated`, read the nodes that show `childCount` next instead of raising `maxNodes`.
+- **Building:** one `figma_batch` for create → layout → text → style. `set` covers opacity, sizing, constraints, min/max size, strokes, effects and text options; `style.apply` and `instance.props` accept names.
+- **Checking:** one `figma_screenshot` with `ids` after a group of edits, not one per edit.
+- When `figma_exec` must search, use `node.findAllWithCriteria({ types: ['TEXT'] })` on the smallest subtree instead of `findAll` with a callback, and `Promise.all` for independent `*Async` reads.
 - Long jobs (`html`, `audit`, `tokens.apply`) default to a 10-minute timeout. `TIMEOUT` means the hub stopped waiting, not that Figma stopped; check `figma_status` jobs before retrying.
 - After any visual change, verify with `figma_screenshot`. Crop or zoom to the changed node; a full-page shot hides edge-level defects.
 

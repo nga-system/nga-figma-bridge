@@ -24715,7 +24715,7 @@ class StdioServerTransport {
 }
 
 // src/server.ts
-import { existsSync as existsSync2, readFileSync as readFileSync2, writeFileSync } from "node:fs";
+import { existsSync as existsSync2, mkdirSync, readFileSync as readFileSync2, statSync as statSync2, writeFileSync } from "node:fs";
 import { dirname as dirname2, join as join2, resolve as resolve2, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -25053,7 +25053,7 @@ async function startBridge(o) {
 var fileForHtml = (file) => ({ dir: dirname(resolve(file)), name: basename(file) });
 
 // src/server.ts
-var VERSION = "0.2.1";
+var VERSION = "0.3.0";
 var HERE = dirname2(fileURLToPath(import.meta.url));
 var ROOT = [resolve2(HERE, ".."), resolve2(HERE, "../..")].find((d) => existsSync2(join2(d, "handlers"))) ?? resolve2(HERE, "..");
 var log = (m) => process.stderr.write(`[nga-figma-bridge] ${m}
@@ -25079,26 +25079,49 @@ if (process.argv[2] === "serve") {
     const file = isAbsolute(p) || p.endsWith(".json") ? resolve2(p) : join2(ROOT, "presets", `${p}.json`);
     return JSON.parse(readFileSync2(file, "utf8"));
   };
+  const shootMany = async (ids, args, outDir, timeoutMs) => {
+    const r = await bridge().call("screenshots", { ...args, ids }, timeoutMs);
+    if (!r.ok)
+      return reply(r);
+    const shots = r.data.shots;
+    if (outDir)
+      mkdirSync(resolve2(outDir), { recursive: true });
+    const images = [];
+    const meta = shots.map((s) => {
+      if (!("base64" in s))
+        return s;
+      const { base64, ...rest } = s;
+      const jpg = rest.format === "JPG";
+      const path = outDir ? join2(resolve2(outDir), `${rest.id.replace(/[^\w-]+/g, "-")}.${jpg ? "jpg" : "png"}`) : undefined;
+      if (path)
+        writeFileSync(path, Buffer.from(base64, "base64"));
+      images.push({ type: "image", data: base64, mimeType: jpg ? "image/jpeg" : "image/png" });
+      return { ...rest, file: path };
+    });
+    return { content: [...images, { type: "text", text: JSON.stringify(meta) }] };
+  };
   const timeout = number2().int().positive().optional().describe("ms to wait for Figma (default 120000)");
   const any = record(string2(), unknown());
   server.registerTool("figma_status", { description: "Hub and Figma plugin connection state, plugin version, loaded handlers, running jobs with progress. Call first; if connected=false ask the user to open Plugins → NGA Figma Bridge in Figma and press 연결." }, async () => text(await bridge().status()));
   server.registerTool("figma_command", {
-    description: "Run any NGA Figma Bridge command. Read: ping pages page.set nodes find spec select selection screenshot audit · Edit: resize move rename delete clone reparent radius fill stroke text autolayout frame · Components: component.create instance.create instance.swapIn · Variables: vars.list vars.ensure vars.bind vars.mode tokens.values tokens.apply fit.textBoxes · Render: html · Control: batch exec. Writes to protected pages fail with PAGE_PROTECTED.",
+    description: "Run any NGA Figma Bridge command. Read: ping pages page.set nodes find spec select selection screenshot screenshots audit · Edit: resize move rename delete clone reparent radius fill stroke text text.create autolayout frame set style.apply image · Components: component.create instance.create instance.swapIn instance.props · Variables: vars.list vars.ensure vars.bind vars.mode tokens.values tokens.apply fit.textBoxes · Render: html · Control: batch exec. Writes to protected pages fail with PAGE_PROTECTED.",
     inputSchema: { cmd: string2(), args: any.optional(), timeoutMs: timeout }
   }, async ({ cmd, args, timeoutMs }) => run(cmd, args ?? {}, timeoutMs));
-  server.registerTool("figma_pages", { description: "List pages with ids and top-level frame counts." }, async () => run("pages", {}));
+  server.registerTool("figma_pages", { description: "List pages: id, name, whether it is current or protected." }, async () => run("pages", {}));
   server.registerTool("figma_find", {
-    description: "Find nodes by name/type on a page. args: page (name or id), name (substring), type, deep (default true), limit.",
-    inputSchema: { page: string2().optional(), name: string2().optional(), type: string2().optional(), deep: boolean2().optional(), limit: number2().int().optional() }
+    description: "Find nodes under a page or a node. parent (node id) limits the search to that subtree and is much faster than a whole page. name is a regular expression, text matches text content, type is a node type such as TEXT or INSTANCE, deep=false looks at direct children only, limit defaults to 500.",
+    inputSchema: { page: string2().optional(), parent: string2().optional(), name: string2().optional(), text: string2().optional(), type: string2().optional(), deep: boolean2().optional(), limit: number2().int().optional() }
   }, async (a) => run("find", a));
   server.registerTool("figma_spec", {
-    description: "Node tree with geometry, fills, text, auto-layout and bound variables.",
-    inputSchema: { id: string2(), depth: number2().int().optional() }
+    description: 'Node tree: geometry, fills, strokes, effects, radius, text (with runs when mixed), auto-layout and grid, sizing, constraints, style and variable names, component properties. Only non-default values are listed; children of hidden nodes are left out unless hidden=true. Pass ids to read several nodes in one call, depth to limit levels (-1 = all), fields (e.g. ["text","layout"]) to read only those keys (much faster; add "width" for x y width height), maxNodes to cap the reply (default 300; truncated=true and childCount show where it was cut, so read those nodes next).',
+    inputSchema: { id: string2().optional(), ids: array(string2()).min(1).optional(), depth: number2().int().optional(), fields: array(string2()).optional(), maxNodes: number2().int().positive().optional(), hidden: boolean2().optional() }
   }, async (a) => run("spec", a));
   server.registerTool("figma_screenshot", {
-    description: "Export a node as an image and return it. Optional out saves the file locally too.",
-    inputSchema: { id: string2(), scale: number2().positive().optional(), maxSide: number2().int().optional(), format: _enum(["PNG", "JPG"]).optional(), out: string2().optional(), timeoutMs: timeout }
-  }, async ({ out, timeoutMs, ...a }) => {
+    description: "Export nodes as images and return them. Use id for one node, or ids (up to 20) to get several in one call instead of calling repeatedly. out saves the single image to a file; outDir saves each of ids as <id>.png/.jpg there. maxSide caps the longest side (default 4096 for id, 1600 for ids).",
+    inputSchema: { id: string2().optional(), ids: array(string2()).min(1).max(20).optional(), outDir: string2().optional(), scale: number2().positive().optional(), maxSide: number2().int().optional(), format: _enum(["PNG", "JPG"]).optional(), out: string2().optional(), timeoutMs: timeout }
+  }, async ({ out, outDir, ids, timeoutMs, ...a }) => {
+    if (ids)
+      return shootMany(ids, a, outDir, timeoutMs);
     const r = await bridge().call("screenshot", a, timeoutMs);
     if (!r.ok)
       return reply(r);
@@ -25138,6 +25161,40 @@ if (process.argv[2] === "serve") {
     }
     return run("html", args, timeoutMs ?? 600000);
   });
+  server.registerTool("figma_image", {
+    description: "Put local PNG/JPG/GIF files into Figma. Never send image bytes or base64 through figma_exec; use this. Each image: file (local path) plus id (fill that node), or parent/page (create a rectangle; x y width height name), or neither (register only, returns hash for use in fills). Send all images in one call. Max 4096px per side.",
+    inputSchema: {
+      images: array(object2({
+        file: string2(),
+        id: string2().optional(),
+        parent: string2().optional(),
+        page: string2().optional(),
+        x: number2().optional(),
+        y: number2().optional(),
+        width: number2().positive().optional(),
+        height: number2().positive().optional(),
+        name: string2().optional(),
+        scaleMode: _enum(["FILL", "FIT", "CROP", "TILE"]).optional()
+      })).min(1),
+      timeoutMs: timeout
+    }
+  }, async ({ images, timeoutMs }) => {
+    const missing = images.map((i) => resolve2(i.file)).filter((f) => !existsSync2(f) || !statSync2(f).isFile());
+    if (missing.length)
+      return reply({ ok: false, error: { code: "INVALID_INPUT", message: `file not found: ${missing.join(", ")}` } });
+    const b = bridge();
+    const args = await Promise.all(images.map(async ({ file, ...rest }) => {
+      if (b.remote)
+        return { ...rest, base64: readFileSync2(resolve2(file)).toString("base64") };
+      const { dir, name } = fileForHtml(file);
+      return { ...rest, url: `${await b.mount(dir)}${encodeURIComponent(name)}` };
+    }));
+    return run("image", { images: args }, timeoutMs ?? 600000);
+  });
+  server.registerTool("figma_batch", {
+    description: 'Run many commands in one call, in order. Prefer this over repeated calls and over figma_exec. ops: [{cmd, args, as?}] with any figma_command command. A later op can use an earlier result: "$0.id" is the id returned by op 0, "$card.id" the id returned by the op with as:"card". Example: [{cmd:"frame",as:"card",args:{page:"Design",name:"Card",width:320,height:200}},{cmd:"autolayout",args:{id:"$card.id",mode:"VERTICAL",gap:8,padding:16}},{cmd:"text.create",args:{parent:"$card.id",chars:"Title",fontSize:20}}]. Each op reports ok or error; stopOnError stops at the first failure (earlier ops stay applied).',
+    inputSchema: { ops: array(object2({ cmd: string2(), args: any.optional(), as: string2().optional() })).min(1), stopOnError: boolean2().optional(), timeoutMs: timeout }
+  }, async ({ timeoutMs, ...a }) => run("batch", a, timeoutMs ?? 600000));
   server.registerTool("figma_audit", {
     description: "Audit a page or nodes: fonts in use, raw (unbound) colors with samples, text overflow.",
     inputSchema: { page: string2().optional(), ids: array(string2()).optional(), timeoutMs: timeout }
@@ -25153,7 +25210,7 @@ if (process.argv[2] === "serve") {
     }
   });
   server.registerTool("figma_exec", {
-    description: "Escape hatch: run JS in the plugin sandbox (async body; `figma`, `ctx` in scope; return a JSON value). Bypasses the page guard — never write to protected pages with it.",
+    description: "Last resort when no command fits (see figma_batch, figma_image, figma_command): run JS in the plugin sandbox (async body; `figma`, `ctx` in scope; return a JSON value). Bypasses the page guard — never write to protected pages with it.",
     inputSchema: { code: string2(), timeoutMs: timeout }
   }, async ({ code, timeoutMs }) => run("exec", { code }, timeoutMs));
   server.registerTool("figma_reload_handlers", { description: "Push handlers/*.js to the plugin now (also happens automatically on file change)." }, async () => {

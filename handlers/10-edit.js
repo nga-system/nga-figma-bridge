@@ -151,6 +151,7 @@ H.register('autolayout', async (a) => {
   if (a.primarySizing) n.primaryAxisSizingMode = a.primarySizing;
   if (a.counterSizing) n.counterAxisSizingMode = a.counterSizing;
   if (a.wrap) n.layoutWrap = a.wrap;
+  if (a.crossGap != null) n.counterAxisSpacing = a.crossGap;
   if (a.clips != null) n.clipsContent = !!a.clips;
   return { id: n.id, mode: n.layoutMode };
 });

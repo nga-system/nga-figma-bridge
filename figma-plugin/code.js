@@ -3,7 +3,7 @@
 // Owns: RPC dispatch (one job at a time), write guard for protected pages, UI round-trips,
 // and hot-reload of command handlers (handlers/*.js are bundled into code.js and, when the
 // sandbox allows `new Function`, replaced live by the server without reopening the plugin).
-const VERSION = '0.2.1';
+const VERSION = '0.3.0';
 const PROTOCOL = 1;
 const ERROR_CODES = ['INVALID_INPUT', 'UNKNOWN_COMMAND', 'NOT_FOUND', 'PAGE_PROTECTED', 'PLUGIN_OFFLINE', 'TIMEOUT', 'EXEC_UNSUPPORTED', 'FONT_MISSING', 'UI_FAILED', 'INTERNAL'];
 
@@ -168,6 +168,9 @@ figma.ui.onmessage = (m) => {
     if (m.ok) p.resolve(m.data); else p.reject(new BridgeError('UI_FAILED', m.error || 'ui task failed'));
     return;
   }
+  // remember whether the user left the bridge connected, so a plugin reload picks up where it was
+  if (m.type === 'uiLoaded') { figma.clientStorage.getAsync('autoConnect').then((on) => { if (on) figma.ui.postMessage({ type: 'autoConnect' }); }).catch(() => {}); return; }
+  if (m.type === 'autoConnect') { figma.clientStorage.setAsync('autoConnect', !!m.on).catch(() => {}); return; }
   if (m.type === 'uiReady') {
     figma.ui.postMessage({ type: 'hello', version: VERSION, protocol: PROTOCOL, evalSupported, page: figma.currentPage.name, errorCodes: ERROR_CODES });
   }
@@ -178,6 +181,21 @@ figma.ui.onmessage = (m) => {
 (function (H, ctx, figma) {
 // Read-only commands: pages, nodes, find, spec, select, screenshot, audit.
 // Runs inside the plugin (H, ctx, figma in scope). Hot-reloadable.
+
+// run fn over items, at most `size` at a time; every item settles to { ok, data } | { ok, error }
+ctx.pool = async (items, size, fn) => {
+  const out = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      try { out[i] = { ok: true, data: await fn(items[i], i) }; }
+      catch (e) { out[i] = { ok: false, error: { code: (e && e.code) || 'INTERNAL', message: String((e && e.message) || e).slice(0, 500) } }; }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(size, items.length) }, worker));
+  return out;
+};
 
 const box = (n) => ({ id: n.id, name: n.name, type: n.type, x: Math.round(n.x * 100) / 100, y: Math.round(n.y * 100) / 100, width: Math.round(n.width * 100) / 100, height: Math.round(n.height * 100) / 100 });
 
@@ -204,7 +222,8 @@ H.register('find', async (a) => {
   const limit = a.limit || 500;
   const out = [];
   const hit = (n) => (!re || re.test(n.name)) && (!types || types.includes(n.type)) && (!a.text || (n.type === 'TEXT' && n.characters.includes(a.text)));
-  const kids = a.deep === false ? root.children : root.findAll(hit);
+  // findAllWithCriteria is the engine's own type index; a findAll callback visits every node from JS
+  const kids = a.deep === false ? root.children : types ? root.findAllWithCriteria({ types }).filter(hit) : root.findAll(hit);
   for (const n of kids) { if (a.deep === false && !hit(n)) continue; out.push(box(n)); if (out.length >= limit) break; }
   return { count: out.length, nodes: out };
 });
@@ -212,52 +231,164 @@ H.register('find', async (a) => {
 function paintsOut(paints) {
   if (!paints || paints === figma.mixed) return paints === figma.mixed ? 'mixed' : [];
   return paints.filter((p) => p.visible !== false).map((p) => {
-    if (p.type === 'SOLID') return { type: 'SOLID', hex: ctx.hexOf(p.color), opacity: p.opacity, variable: p.boundVariables && p.boundVariables.color ? p.boundVariables.color.id : undefined };
+    if (p.type === 'SOLID') return { type: 'SOLID', hex: ctx.hexOf(p.color), opacity: p.opacity === 1 ? undefined : p.opacity, variable: p.boundVariables && p.boundVariables.color ? p.boundVariables.color.id : undefined };
     if (p.type === 'IMAGE') return { type: 'IMAGE', scaleMode: p.scaleMode, hash: p.imageHash };
     return { type: p.type };
   });
 }
 
-async function specOf(n, depth) {
-  const s = box(n);
-  if (n.visible === false) s.visible = false;
-  if ('fills' in n) s.fills = paintsOut(n.fills);
-  if ('strokes' in n && n.strokes.length) { s.strokes = paintsOut(n.strokes); s.strokeWeight = n.strokeWeight; }
-  if ('topLeftRadius' in n && n.type !== 'TEXT') {
-    const r = [n.topLeftRadius, n.topRightRadius, n.bottomRightRadius, n.bottomLeftRadius];
-    if (r.some((x) => x)) s.radius = r;
-  }
-  if ('layoutMode' in n && n.layoutMode !== 'NONE') {
-    s.layout = { mode: n.layoutMode, gap: n.itemSpacing, padding: [n.paddingTop, n.paddingRight, n.paddingBottom, n.paddingLeft], primary: n.primaryAxisAlignItems, counter: n.counterAxisAlignItems, primarySizing: n.primaryAxisSizingMode, counterSizing: n.counterAxisSizingMode, wrap: n.layoutWrap };
-  }
-  if ('layoutSizingHorizontal' in n && n.parent && 'layoutMode' in n.parent && n.parent.layoutMode !== 'NONE') s.sizing = [n.layoutSizingHorizontal, n.layoutSizingVertical];
-  if (n.type === 'TEXT') {
-    s.text = {
-      chars: n.characters.slice(0, 400),
-      fontSize: n.fontSize === figma.mixed ? 'mixed' : n.fontSize,
-      font: n.fontName === figma.mixed ? 'mixed' : n.fontName.family + ' ' + n.fontName.style,
-      lineHeight: n.lineHeight === figma.mixed ? 'mixed' : n.lineHeight,
-      align: n.textAlignHorizontal, autoResize: n.textAutoResize,
-    };
-  }
-  if (n.boundVariables && Object.keys(n.boundVariables).length) s.bound = Object.keys(n.boundVariables);
-  if (n.type === 'INSTANCE') {
-    s.instance = true;
-    const m = await n.getMainComponentAsync();
-    if (m) s.mainComponent = { id: m.id, name: m.name, set: m.parent && m.parent.type === 'COMPONENT_SET' ? m.parent.name : null };
-  }
-  if (n.type === 'COMPONENT') s.component = true;
-  if ('children' in n) {
-    if (depth === 0) s.childCount = n.children.length;
-    else { s.children = []; for (const c of n.children) s.children.push(await specOf(c, depth - 1)); }
-  }
-  return s;
+const round2 = (x) => Math.round(x * 100) / 100;
+const isSet = (v) => v !== undefined && v !== null && v !== figma.mixed;
+
+// id → name lookups shared by one spec call; caching the promise means each variable/style is read once
+function nameLookup() {
+  const memo = new Map();
+  const get = (id, read) => {
+    if (!memo.has(id)) memo.set(id, read(id).then((x) => (x ? x.name : id)).catch(() => id));
+    return memo.get(id);
+  };
+  return {
+    variable: (id) => get(id, (i) => figma.variables.getVariableByIdAsync(i)),
+    style: (id) => get(id, (i) => figma.getStyleByIdAsync(i)),
+  };
 }
 
-// node tree; depth -1 = full
+async function boundNames(bound, look) {
+  const out = {};
+  for (const [field, v] of Object.entries(bound || {})) {
+    const ids = (Array.isArray(v) ? v : v && v.type === 'VARIABLE_ALIAS' ? [v] : Object.values(v || {})).filter((x) => x && x.id).map((x) => x.id);
+    if (!ids.length) continue;
+    const names = await Promise.all(ids.map(look.variable));
+    out[field] = names.length === 1 ? names[0] : names;
+  }
+  return out;
+}
+
+function effectsOut(effects) {
+  return effects.filter((e) => e.visible !== false).map((e) => ({ type: e.type, radius: e.radius, offset: e.offset ? [e.offset.x, e.offset.y] : undefined, spread: e.spread || undefined, hex: e.color ? ctx.hexOf(e.color) : undefined, alpha: e.color ? round2(e.color.a) : undefined }));
+}
+
+function layoutOut(n, mode) {
+  const l = { mode, padding: [n.paddingTop, n.paddingRight, n.paddingBottom, n.paddingLeft] };
+  if (mode === 'GRID') return Object.assign(l, { rows: n.gridRowCount, columns: n.gridColumnCount, rowGap: n.gridRowGap, columnGap: n.gridColumnGap });
+  Object.assign(l, { gap: n.itemSpacing, primary: n.primaryAxisAlignItems, counter: n.counterAxisAlignItems, primarySizing: n.primaryAxisSizingMode, counterSizing: n.counterAxisSizingMode });
+  if (n.layoutWrap === 'WRAP') { l.wrap = 'WRAP'; l.crossGap = n.counterAxisSpacing; }
+  return l;
+}
+
+// weight and slant repeat what the style name already says ("Bold", "Italic"); report axes that add something
+const extraAxes = (axes) => { const x = Object.entries(axes).filter(([k, v]) => !((k === 'wght' && v % 100 === 0) || ((k === 'slnt' || k === 'ital') && v === 0))); return x.length ? Object.fromEntries(x) : null; };
+
+function textOut(n) {
+  const val = (v) => (v === figma.mixed ? 'mixed' : v);
+  const chars = n.characters, font = n.fontName, size = n.fontSize, lh = n.lineHeight, ls = n.letterSpacing;
+  const t = { chars: chars.slice(0, 400), fontSize: val(size), font: font === figma.mixed ? 'mixed' : font.family + ' ' + font.style, align: n.textAlignHorizontal, autoResize: n.textAutoResize };
+  if (lh === figma.mixed || lh.unit !== 'AUTO') t.lineHeight = val(lh);
+  if (chars.length > 400) t.length = chars.length;
+  const axes = font !== figma.mixed && font.variationSettings ? extraAxes(font.variationSettings) : null;
+  if (axes) t.axes = axes;
+  if (ls === figma.mixed || (ls && ls.value)) t.letterSpacing = val(ls);
+  const tc = n.textCase, deco = n.textDecoration, wrap = n.textWrapStyle;
+  if (tc !== 'ORIGINAL') t.case = val(tc);
+  if (deco !== 'NONE') t.decoration = val(deco);
+  if (n.textTruncation === 'ENDING') t.maxLines = n.maxLines || 1;
+  if (isSet(wrap) && wrap !== 'AUTO') t.wrapStyle = wrap;
+  if (size === figma.mixed || font === figma.mixed || n.fills === figma.mixed) {
+    t.runs = n.getStyledTextSegments(['fontName', 'fontSize', 'fills']).slice(0, 20).map((r) => ({ start: r.start, end: r.end, font: r.fontName.family + ' ' + r.fontName.style, fontSize: r.fontSize, fills: paintsOut(r.fills) }));
+  }
+  return t;
+}
+
+// run = { look, left: node budget, truncated, fields: Set | null, hidden }. Only non-default values are reported.
+// Every property read crosses into the engine, so a field that was not asked for is never read, and values
+// needed twice (parent layout mode, strokes, children) are read once and passed along.
+async function specOf(n, depth, run, parentMode) {
+  const want = (k) => !run.fields || run.fields.has(k);
+  const type = n.type;
+  const s = run.fields && !run.fields.has('width') ? { id: n.id, name: n.name, type } : box(n);
+  const visible = n.visible !== false;
+  if (!visible) s.visible = false;
+  const isText = type === 'TEXT';
+  const mode = !isText && (want('layout') || want('sizing') || want('constraints') || want('cell')) && 'layoutMode' in n ? n.layoutMode : 'NONE';
+  const inAuto = parentMode !== 'NONE';
+  const absolute = inAuto && want('absolute') && n.layoutPositioning === 'ABSOLUTE';
+  if (absolute) s.absolute = true;
+  if (want('opacity') && 'opacity' in n) { const o = n.opacity; if (o < 1) s.opacity = round2(o); }
+  if (want('rotation') && 'rotation' in n) { const r = n.rotation; if (r) s.rotation = round2(r); }
+  if (want('blendMode') && 'blendMode' in n) { const b = n.blendMode; if (b !== 'PASS_THROUGH' && b !== 'NORMAL') s.blendMode = b; }
+  if (want('fills') && 'fills' in n) { const f = paintsOut(n.fills); if (f.length) s.fills = f; }
+  if (want('strokes') && 'strokes' in n) {
+    const strokes = n.strokes;
+    if (strokes.length) {
+      const weight = n.strokeWeight, dash = n.dashPattern;
+      s.strokes = paintsOut(strokes);
+      s.strokeWeight = weight === figma.mixed ? [n.strokeTopWeight, n.strokeRightWeight, n.strokeBottomWeight, n.strokeLeftWeight] : weight;
+      s.strokeAlign = n.strokeAlign;
+      if (dash && dash.length) s.dash = dash;
+    }
+  }
+  if (want('radius') && !isText && 'cornerRadius' in n) {
+    const r = n.cornerRadius;
+    if (r === figma.mixed) s.radius = [n.topLeftRadius, n.topRightRadius, n.bottomRightRadius, n.bottomLeftRadius];
+    else if (r) s.radius = [r, r, r, r];
+  }
+  if (want('effects') && 'effects' in n) { const e = n.effects; if (e.length) s.effects = effectsOut(e); }
+  if (want('clips') && !isText && n.clipsContent) s.clips = true;
+  if (want('layout') && mode !== 'NONE') s.layout = layoutOut(n, mode);
+  if (want('sizing') && inAuto && 'layoutSizingHorizontal' in n) s.sizing = [n.layoutSizingHorizontal, n.layoutSizingVertical];
+  if (want('cell') && parentMode === 'GRID' && 'gridRowAnchorIndex' in n) s.cell = { row: n.gridRowAnchorIndex, column: n.gridColumnAnchorIndex, rowSpan: n.gridRowSpan, columnSpan: n.gridColumnSpan };
+  if (want('constraints') && (!inAuto || absolute) && 'constraints' in n) { const c = n.constraints; if (c.horizontal !== 'MIN' || c.vertical !== 'MIN') s.constraints = [c.horizontal, c.vertical]; }
+  // min/max size only exists on auto-layout frames and their children
+  if (want('sizing') && (inAuto || mode !== 'NONE')) for (const k of ['minWidth', 'maxWidth', 'minHeight', 'maxHeight']) { const v = n[k]; if (isSet(v)) s[k] = v; }
+  if (want('text') && isText) s.text = textOut(n);
+
+  const pending = [];
+  if (want('bound')) {
+    const bound = n.boundVariables;
+    if (bound && Object.keys(bound).length) pending.push(boundNames(bound, run.look).then((b) => { if (Object.keys(b).length) s.bound = b; }));
+  }
+  if (want('styles')) for (const [key, kind] of STYLE_KEYS) {
+    if (!(key in n)) continue;
+    const id = n[key];
+    if (typeof id === 'string' && id) pending.push(run.look.style(id).then((name) => { (s.styles = s.styles || {})[kind] = name; }));
+  }
+  if (type === 'INSTANCE') {
+    s.instance = true;
+    if (want('mainComponent')) pending.push(n.getMainComponentAsync().then((m) => {
+      if (m) s.mainComponent = { id: m.id, name: m.name, set: m.parent && m.parent.type === 'COMPONENT_SET' ? m.parent.name : null };
+    }));
+    // a component set with conflicting variants throws here; the rest of the node is still readable
+    if (want('props')) try { const p = Object.entries(n.componentProperties); if (p.length) s.props = Object.fromEntries(p.map(([k, v]) => [k, v.value])); } catch (e) { s.propsError = String(e && e.message || e).slice(0, 160); }
+  }
+  if (type === 'COMPONENT') s.component = true;
+  if ('children' in n) {
+    const all = n.children;
+    const open = depth !== 0 && (visible || run.hidden);
+    const kids = open ? all.slice(0, Math.max(0, run.left)) : [];
+    run.left -= kids.length;
+    if (kids.length < all.length) { s.childCount = all.length; if (open) run.truncated = true; }
+    if (kids.length) pending.push(Promise.all(kids.map((c) => specOf(c, depth - 1, run, mode))).then((list) => { s.children = list; }));
+  }
+  if (pending.length) await Promise.all(pending);
+  return s;
+}
+const STYLE_KEYS = [['fillStyleId', 'fill'], ['strokeStyleId', 'stroke'], ['effectStyleId', 'effect'], ['textStyleId', 'text']];
+
+// node tree; depth -1 = full. { id } → one tree, { ids } → { nodes: [...] }.
+// fields: read only these keys (id, name, type are always there; "width" adds x y width height).
+// maxNodes caps the reply (default 300, about what one tool reply can carry); a cut node reports childCount.
+// Children of hidden nodes are left out unless hidden: true.
 H.register('spec', async (a) => {
-  const n = await ctx.node(a.id);
-  return await specOf(n, a.depth == null ? -1 : a.depth);
+  const ids = a.ids || [a.id];
+  const run = { look: nameLookup(), left: a.maxNodes || 300, truncated: false, fields: a.fields ? new Set(a.fields) : null, hidden: !!a.hidden };
+  const out = [];
+  for (const id of ids) {
+    const n = await ctx.node(id);
+    out.push(await specOf(n, a.depth == null ? -1 : a.depth, run, n.parent && 'layoutMode' in n.parent ? n.parent.layoutMode : 'NONE'));
+  }
+  if (a.ids) return { nodes: out, truncated: run.truncated || undefined };
+  if (run.truncated) out[0].truncated = true;
+  return out[0];
 });
 
 H.register('select', async (a) => {
@@ -274,15 +405,22 @@ H.register('select', async (a) => {
 
 H.register('selection', async () => figma.currentPage.selection.map(box));
 
-// PNG/JPG export as base64; scale default 1, clamps to 4096px longest side unless maxSide given
-H.register('screenshot', async (a) => {
-  const n = await ctx.node(a.id);
-  const maxSide = a.maxSide || 4096;
+async function shoot(id, a, defaultMaxSide) {
+  const n = await ctx.node(id);
+  const maxSide = a.maxSide || defaultMaxSide;
   let scale = a.scale || 1;
   const longest = Math.max(n.width, n.height) * scale;
   if (longest > maxSide) scale = maxSide / Math.max(n.width, n.height);
   const bytes = await n.exportAsync({ format: a.format === 'JPG' ? 'JPG' : 'PNG', constraint: { type: 'SCALE', value: scale } });
   return { id: n.id, name: n.name, scale, format: a.format === 'JPG' ? 'JPG' : 'PNG', base64: figma.base64Encode(bytes) };
+}
+// PNG/JPG export as base64; scale default 1, clamps to 4096px longest side unless maxSide given
+H.register('screenshot', (a) => shoot(a.id, a, 4096));
+// several nodes in one call (longest side 1600 by default); one bad id does not lose the others
+H.register('screenshots', async (a) => {
+  if (!Array.isArray(a.ids) || !a.ids.length) ctx.fail('INVALID_INPUT', 'ids: array required');
+  const shots = await ctx.pool(a.ids, 4, (id) => shoot(id, a, 1600));
+  return { shots: shots.map((r, i) => (r.ok ? r.data : { id: a.ids[i], error: r.error })) };
 });
 
 // quality audit for frames: fonts, unbound raw colors, text overflowing its parent box
@@ -381,6 +519,50 @@ H.register('exec', async (a) => {
     if (/documentAccess: dynamic-page/.test(msg)) ctx.fail('INVALID_INPUT', msg + ' — use the *Async API (see exec lint list)');
     throw e;
   }
+});
+
+})(H, ctx, figma);
+
+// ---- handlers/06-batch.js ----
+(function (H, ctx, figma) {
+// batch with references: an op can use a value returned by an earlier op, so create → style → fill
+// fits in one call. "$0.id" = field id of op 0's result, "$card.id" = result of the op with as:"card".
+// Overrides the built-in batch from core.js, which stays as the fallback when a hot reload fails.
+// args: { ops: [{ cmd, args, as? }], stopOnError? }
+
+// the path must start with a letter so text such as "$5.00" is left alone
+const REF = /^\$(\w+)((?:\.[A-Za-z_]\w*|\[\d+\])+)$/;
+
+function resolveRefs(value, results, names) {
+  if (typeof value === 'string') {
+    const m = REF.exec(value);
+    if (!m) return value;
+    const index = /^\d+$/.test(m[1]) ? Number(m[1]) : names[m[1]];
+    const source = index === undefined ? undefined : results[index];
+    if (!source) ctx.fail('INVALID_INPUT', `${value}: no earlier op with that index or name`);
+    if (!source.ok) ctx.fail('INVALID_INPUT', `${value}: op ${index} failed`);
+    let v = source.data;
+    for (const key of m[2].match(/[A-Za-z_]\w*|\d+/g)) v = v == null ? undefined : v[key];
+    if (v === undefined) ctx.fail('INVALID_INPUT', `${value}: not in the result of op ${index}`);
+    return v;
+  }
+  if (Array.isArray(value)) return value.map((x) => resolveRefs(x, results, names));
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, x]) => [k, resolveRefs(x, results, names)]));
+  return value;
+}
+
+H.register('batch', async (a) => {
+  if (!Array.isArray(a.ops)) ctx.fail('INVALID_INPUT', 'ops: array of {cmd,args} required');
+  const results = [];
+  const names = {};
+  for (const [i, op] of a.ops.entries()) {
+    if (i % 10 === 0) ctx.progress(i, a.ops.length, op && op.cmd);
+    try { results.push({ ok: true, data: await ctx.call(op.cmd, resolveRefs(op.args || {}, results, names)) }); }
+    catch (e) { results.push({ ok: false, error: { code: (e && e.code) || 'INTERNAL', message: String((e && e.message) || e).slice(0, 2000) } }); }
+    if (op && op.as) names[op.as] = i;
+    if (!results[i].ok && a.stopOnError) break;
+  }
+  return { results, failed: results.filter((r) => !r.ok).length };
 });
 
 })(H, ctx, figma);
@@ -540,6 +722,7 @@ H.register('autolayout', async (a) => {
   if (a.primarySizing) n.primaryAxisSizingMode = a.primarySizing;
   if (a.counterSizing) n.counterAxisSizingMode = a.counterSizing;
   if (a.wrap) n.layoutWrap = a.wrap;
+  if (a.crossGap != null) n.counterAxisSpacing = a.crossGap;
   if (a.clips != null) n.clipsContent = !!a.clips;
   return { id: n.id, mode: n.layoutMode };
 });
@@ -587,6 +770,163 @@ H.register('instance.swapIn', async (a) => {
   if (a.keepSize !== false) inst.resize(target.width, target.height);
   target.remove();
   return { id: inst.id };
+});
+
+})(H, ctx, figma);
+
+// ---- handlers/11-props.js ----
+(function (H, ctx, figma) {
+// Guarded property writes that used to need exec: set, text.create, style.apply, instance.props.
+
+// order matters: positioning before constraints, sizing after min/max
+const SETTABLE = ['visible', 'locked', 'opacity', 'rotation', 'blendMode', 'clipsContent',
+  'strokeWeight', 'strokeTopWeight', 'strokeRightWeight', 'strokeBottomWeight', 'strokeLeftWeight', 'strokeAlign', 'dashPattern',
+  'layoutPositioning', 'constraints', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight',
+  'layoutSizingHorizontal', 'layoutSizingVertical', 'layoutGrow', 'layoutAlign', 'counterAxisSpacing', 'counterAxisAlignContent',
+  'textAlignVertical', 'textCase', 'textDecoration', 'textTruncation', 'maxLines', 'textWrapStyle', 'paragraphSpacing', 'effects'];
+
+function rgba(hex) {
+  const h = hex.replace('#', '');
+  return Object.assign(ctx.rgb(hex), { a: h.length === 8 ? parseInt(h.slice(6), 16) / 255 : 1 });
+}
+// effects accept a hex string ("#00000040") as color; the rest is Figma's Effect shape
+const effectIn = (e) => {
+  if (!/SHADOW$/.test(e.type)) return Object.assign({ visible: true }, e);
+  return Object.assign({ visible: true, blendMode: 'NORMAL', offset: { x: 0, y: 0 }, radius: 0, spread: 0 }, e, { color: typeof e.color === 'string' ? rgba(e.color) : e.color || rgba('#00000040') });
+};
+
+// { id | ids, props: { opacity, layoutSizingHorizontal, effects, ... } }
+H.register('set', async (a) => {
+  const props = a.props || {};
+  const unknown = Object.keys(props).filter((k) => !SETTABLE.includes(k));
+  if (unknown.length) ctx.fail('INVALID_INPUT', `not settable: ${unknown.join(', ')} (allowed: ${SETTABLE.join(' ')})`);
+  const keys = SETTABLE.filter((k) => k in props);
+  if (!keys.length) ctx.fail('INVALID_INPUT', 'props required');
+  const nodes = [];
+  for (const id of a.ids || [a.id]) nodes.push(await ctx.writable(id));
+  for (const n of nodes) {
+    const missing = keys.filter((k) => !(k in n));
+    if (missing.length) ctx.fail('INVALID_INPUT', `${n.type} ${n.id} has no ${missing.join(', ')}`);
+  }
+  for (const n of nodes) {
+    if (n.type === 'TEXT') await ctx.loadFonts(n);
+    for (const k of keys) {
+      try { n[k] = k === 'effects' ? props.effects.map(effectIn) : props[k]; }
+      catch (e) { ctx.fail('INVALID_INPUT', `${n.id} ${k}: ${String((e && e.message) || e)}`); }
+    }
+  }
+  return { ids: nodes.map((n) => n.id), set: keys };
+});
+
+// { parent | page, x?, y?, name?, chars, ...same options as text }
+H.register('text.create', async (a) => {
+  const parent = a.parent ? await ctx.writable(a.parent) : await ctx.page(a.page);
+  ctx.assertWritable(parent);
+  if (!('appendChild' in parent)) ctx.fail('INVALID_INPUT', `${parent.type} cannot hold children`);
+  const n = figma.createText();
+  try {
+    parent.appendChild(n);
+    await ctx.call('text', Object.assign({}, a, { id: n.id }));
+    if (a.name) n.name = a.name;
+    if (a.x != null) n.x = a.x;
+    if (a.y != null) n.y = a.y;
+  } catch (e) { n.remove(); throw e; }
+  return { id: n.id, width: n.width, height: n.height };
+});
+
+const STYLES = {
+  text: ['getLocalTextStylesAsync', 'setTextStyleIdAsync'],
+  fill: ['getLocalPaintStylesAsync', 'setFillStyleIdAsync'],
+  stroke: ['getLocalPaintStylesAsync', 'setStrokeStyleIdAsync'],
+  effect: ['getLocalEffectStylesAsync', 'setEffectStyleIdAsync'],
+};
+// { id | ids, kind: text|fill|stroke|effect, style: name or id }
+H.register('style.apply', async (a) => {
+  const spec = STYLES[a.kind];
+  if (!spec) ctx.fail('INVALID_INPUT', `kind must be one of ${Object.keys(STYLES).join(', ')}`);
+  const style = (await figma[spec[0]]()).find((s) => s.name === a.style || s.id === a.style) || (/^S:/.test(a.style || '') ? await figma.getStyleByIdAsync(a.style) : null);
+  if (!style) ctx.fail('NOT_FOUND', `${a.kind} style not found: ${a.style}`);
+  const ids = a.ids || [a.id];
+  for (const id of ids) {
+    const n = await ctx.writable(id);
+    if (!(spec[1] in n)) ctx.fail('INVALID_INPUT', `${n.type} takes no ${a.kind} style`);
+    if (a.kind === 'text') { await ctx.loadFonts(n); await figma.loadFontAsync(style.fontName); }
+    await n[spec[1]](style.id);
+  }
+  return { ids, style: { id: style.id, name: style.name } };
+});
+
+// { id, props: { "Label": "Save", "Size": "Large" } } — property names work with or without the "#12:3" suffix
+H.register('instance.props', async (a) => {
+  const n = await ctx.writable(a.id);
+  if (n.type !== 'INSTANCE') ctx.fail('INVALID_INPUT', 'not an INSTANCE');
+  const known = Object.keys(n.componentProperties);
+  const next = {};
+  for (const [name, value] of Object.entries(a.props || {})) {
+    const hits = known.includes(name) ? [name] : known.filter((k) => k.split('#')[0] === name);
+    if (hits.length !== 1) ctx.fail('INVALID_INPUT', `property "${name}" ${hits.length ? 'is ambiguous' : 'not found'}; available: ${known.join(', ')}`);
+    next[hits[0]] = value;
+  }
+  n.setProperties(next);
+  return { id: n.id, set: Object.keys(next) };
+});
+
+})(H, ctx, figma);
+
+// ---- handlers/12-image.js ----
+(function (H, ctx, figma) {
+// image: put image files into Figma without sending their bytes through exec.
+// The hub serves the file, the plugin UI fetches it, and only a short path travels in the command.
+// args: { images: [{ url | base64, id?, parent?, page?, x?, y?, width?, height?, name?, scaleMode? }] }
+//   id → fill that node · parent or page → new rectangle · neither → only register the image and return its hash
+
+H.register('image', async (a) => {
+  if (!Array.isArray(a.images) || !a.images.length) ctx.fail('INVALID_INPUT', 'images: array required');
+  const loads = new Map(); // the same file used twice is fetched once
+  const load = (item) => {
+    if (!item.url && !item.base64) ctx.fail('INVALID_INPUT', 'url or base64 required');
+    const read = async () => {
+      const bytes = item.base64 ? figma.base64Decode(item.base64) : await ctx.ui('fetch', { url: item.url });
+      let image;
+      try { image = figma.createImage(bytes); }
+      catch (e) { ctx.fail('INVALID_INPUT', `${String((e && e.message) || e)} (PNG, JPG or GIF, up to 4096px per side)`); }
+      return { hash: image.hash, size: await image.getSizeAsync() };
+    };
+    if (!item.url) return read();
+    if (!loads.has(item.url)) loads.set(item.url, read());
+    return loads.get(item.url);
+  };
+  let done = 0;
+  const loaded = await ctx.pool(a.images, 4, async (item) => {
+    // resolve the target first: a protected page must refuse before anything is loaded
+    const target = item.id ? await ctx.writable(item.id) : null;
+    if (target && !('fills' in target)) ctx.fail('INVALID_INPUT', `${target.type} has no fills`);
+    const parent = target ? null : item.parent ? await ctx.writable(item.parent) : item.page ? await ctx.page(item.page) : null;
+    if (parent) ctx.assertWritable(parent);
+    const image = await load(item);
+    ctx.progress(++done, a.images.length, 'image');
+    return { target, parent, image };
+  });
+  // place one at a time so children keep the order of the images array
+  const results = await ctx.pool(a.images, 1, async (item, i) => {
+    if (!loaded[i].ok) ctx.fail(loaded[i].error.code, loaded[i].error.message);
+    const { target, parent, image: { hash, size } } = loaded[i].data;
+    const out = { hash, width: size.width, height: size.height };
+    const paint = { type: 'IMAGE', imageHash: hash, scaleMode: item.scaleMode || 'FILL' };
+    if (target) { target.fills = [paint]; return Object.assign(out, { id: target.id }); }
+    if (!parent) return out;
+    const n = figma.createRectangle();
+    parent.appendChild(n);
+    // one given side keeps the image's ratio
+    const w = item.width || (item.height ? item.height * size.width / size.height : size.width);
+    n.resize(w, item.height || w * size.height / size.width);
+    n.fills = [paint];
+    n.name = item.name || 'Image';
+    if (item.x != null) n.x = item.x;
+    if (item.y != null) n.y = item.y;
+    return Object.assign(out, { id: n.id });
+  });
+  return { results, failed: results.filter((r) => !r.ok).length };
 });
 
 })(H, ctx, figma);
@@ -954,7 +1294,7 @@ function extractLayout(rid) {
       if (!/flex/.test(cs.display)) return null;
       if (/reverse/.test(cs.flexDirection)) return null;
       const dir = cs.flexDirection.startsWith('column') ? 'V' : 'H';
-      const primary = { 'flex-start': 'MIN', start: 'MIN', normal: 'MIN', left: 'MIN', center: 'CENTER', 'flex-end': 'MAX', end: 'MAX', right: 'MAX', 'space-between': 'SPACE_BETWEEN' }[cs.justifyContent];
+      const primary = { 'flex-start': 'MIN', start: 'MIN', normal: 'MIN', left: 'MIN', center: 'CENTER', 'flex-end': 'MAX', end: 'MAX', right: 'MAX', 'space-between': 'SPACE_BETWEEN', 'space-around': 'SPACE_AROUND', 'space-evenly': 'SPACE_EVENLY' }[cs.justifyContent];
       const counter = { 'flex-start': 'MIN', start: 'MIN', normal: 'MIN', stretch: 'MIN', center: 'CENTER', 'flex-end': 'MAX', end: 'MAX', baseline: 'BASELINE' }[cs.alignItems];
       if (!primary || !counter) return null;
       for (const k of el.childNodes) if (k.nodeType === 3 && k.nodeValue.trim()) return null;
@@ -966,7 +1306,7 @@ function extractLayout(rid) {
         if (Math.abs(mm) > 0.5 || (kc.order && kc.order !== '0')) return null;
       }
       const gap = dir === 'H' ? px(cs.columnGap) : px(cs.rowGap);
-      return { dir, gap, rowGap: px(cs.rowGap), pad: [px(cs.paddingTop) + px(cs.borderTopWidth), px(cs.paddingRight) + px(cs.borderRightWidth), px(cs.paddingBottom) + px(cs.borderBottomWidth), px(cs.paddingLeft) + px(cs.borderLeftWidth)], primary, counter, wrap: cs.flexWrap === 'wrap' };
+      return { dir, gap, crossGap: dir === 'H' ? px(cs.rowGap) : px(cs.columnGap), pad: [px(cs.paddingTop) + px(cs.borderTopWidth), px(cs.paddingRight) + px(cs.borderRightWidth), px(cs.paddingBottom) + px(cs.borderBottomWidth), px(cs.paddingLeft) + px(cs.borderLeftWidth)], primary, counter, wrap: cs.flexWrap === 'wrap' };
     }
 
     function walk(el, prect) {
@@ -1051,7 +1391,7 @@ ctx.layoutScript = extractLayout.toString();
 //   { k:'frame'|'text'|'image'|'svg', name, x, y, w, h, abs?, opacity?,
 //     fills?:[{t:'solid',c}|{t:'image',url,fit}|{t:'linear',angle,stops:[{c,p}]}],
 //     radius?:[tl,tr,br,bl], stroke?:{c,w}, shadow?:{x,y,blur,spread,c}, clip?,
-//     layout?:{dir:'H'|'V',gap,rowGap,pad:[t,r,b,l],primary,counter,wrap}, children?,
+//     layout?:{dir:'H'|'V',gap,crossGap,pad:[t,r,b,l],primary,counter,wrap}, children?,
 //     text?:{chars, runs:[{s,e,family,weight,italic,size,c,ls,lh,deco}], align, upper, autoResize},
 //     image?:{url, fit}, svg? }   colors c = {r,g,b,a} in 0..1
 
@@ -1179,7 +1519,7 @@ H.register('html', async (a, c) => {
         [node.paddingTop, node.paddingRight, node.paddingBottom, node.paddingLeft] = L.pad || [0, 0, 0, 0];
         node.primaryAxisAlignItems = L.primary || 'MIN';
         node.counterAxisAlignItems = L.counter || 'MIN';
-        if (L.wrap && L.dir === 'H') { node.layoutWrap = 'WRAP'; node.counterAxisSpacing = L.rowGap || 0; }
+        if (L.wrap) { node.layoutWrap = 'WRAP'; node.counterAxisSpacing = L.crossGap || 0; }
       }
       node.resize(Math.max(0.01, n.w), Math.max(0.01, n.h));
     }
