@@ -70,7 +70,9 @@ Recurring corrections from the user's design sessions (2026-11 ~ 12). Check thes
 
 ## Several Claude sessions
 
-The first session owns port 7777. Later sessions relay to it. When the owner exits, a relay takes over within about 3 seconds. The Figma plugin reconnects by itself.
+A server exits after 24 hours without a `figma_*` call (`NGA_IDLE_HOURS`). If the tools fail or are missing in a session that sat idle, ask the user to run `/mcp` → nga-figma-bridge → Reconnect.
+
+The first session owns port 7777. Later sessions relay to it. When the owner exits, a relay takes over within about a second. The Figma plugin reconnects by itself. A newer version replaces an older owner; `figma_status` shows the hub's `server.version` (missing = before 0.3.2, so the plugin runs old handlers: restart that session).
 
 ## Figma on another machine
 

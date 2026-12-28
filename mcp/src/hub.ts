@@ -3,14 +3,17 @@
 // If the port is already owned by another NGA hub (another Claude session), we become a relay client.
 import http from "node:http";
 import https from "node:https";
-import { readdirSync, readFileSync, existsSync, statSync, createReadStream, watch } from "node:fs";
+import net from "node:net";
+import { pipeline } from "node:stream";
+import { readdirSync, readFileSync, existsSync, statSync, createReadStream, watch, type FSWatcher } from "node:fs";
 import { join, normalize, extname, dirname, basename, resolve, sep } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { WebSocketServer, type WebSocket } from "ws";
+import { isOlder, listenerOn, planReplacement, type HubState } from "./upgrade";
 import { HTTP_STATUS, PROTOCOL_VERSION, ERROR_CODES, isErrorCode, type ErrorCode, type FromPlugin, type ToPlugin, type WireResult } from "./protocol";
 
 export const HUB_NAME = "nga-figma-bridge";
-export type HubOptions = { port: number; handlersDir: string; root?: string; protectedPages: string[]; remote?: string; log?: (m: string) => void };
+export type HubOptions = { version: string; port: number; handlersDir: string; root?: string; protectedPages: string[]; remote?: string; onActivity?: () => void; log?: (m: string) => void };
 export interface Bridge {
   readonly mode: "owner" | "relay";
   readonly remote?: boolean; // hub lives on another machine: local files cannot be mounted
@@ -37,7 +40,7 @@ function isRequestAllowed(surface: HubSurface, origin: string | undefined, host:
 // A job stays listed until the plugin answers, also after its caller stopped waiting (abandoned),
 // because until then it still holds the plugin's one-at-a-time queue.
 type Job = { id: string; cmd: string; key: string; startedAt: number; abandoned: boolean; progress?: { done: number; total: number; label?: string }; done: Promise<WireResult>; finish: (r: WireResult) => void };
-type LateResult = { id: string; cmd: string; key: string; at: number; result: WireResult };
+type LateResult = { id: string; cmd: string; key: string; at: number; summary: { ok: boolean; result?: string; error?: unknown }; result?: WireResult }; // result is dropped once a retry can no longer use it
 
 const STOP_GRACE_MS = 2000; // time for a stopped job to say what it left behind
 const LATE_REUSE_MS = 60_000; // an identical retry within this time gets the late result instead of a second run
@@ -68,17 +71,29 @@ class OwnerHub implements Bridge {
   private late: LateResult[] = [];
   private seq = 0;
   private readonly boot = randomUUID().slice(0, 4); // a reply to a previous hub's job must not match one of ours
-  constructor(private o: HubOptions, private server: http.Server) {}
+  private watcher: FSWatcher | null = null;
+  private wss: WebSocketServer | null = null;
+  constructor(private o: HubOptions, private server: http.Server, private onSteppedDown: () => void) {}
 
   attach() {
     const wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 * 1024 });
+    this.wss = wss;
     this.server.on("upgrade", (req, sock, head) => {
       if (!req.url?.startsWith("/plugin") || !isRequestAllowed("plugin", req.headers.origin, req.headers.host)) return sock.destroy();
       wss.handleUpgrade(req, sock, head, (ws) => this.onPlugin(ws));
     });
-    this.server.on("request", (req, res) => this.onHttp(req, res).catch((e) => { res.writeHead(500, CORS); res.end(String(e)); }));
+    this.server.on("request", (req, res) => this.onHttp(req, res).catch((e) => { if (res.headersSent) return res.destroy(); res.writeHead(500, CORS); res.end(String(e)); }));
     let t: NodeJS.Timeout | null = null;
-    try { watch(this.o.handlersDir, () => { if (t) clearTimeout(t); t = setTimeout(() => this.pushHandlers(), 200); }); } catch {}
+    try { this.watcher = watch(this.o.handlersDir, () => { if (t) clearTimeout(t); t = setTimeout(() => this.pushHandlers(), 200); }); } catch {}
+  }
+
+  // a newer hub takes the port; the plugin reconnects to it by itself
+  private stepDown() {
+    this.onSteppedDown();
+    this.watcher?.close();
+    this.server.close();
+    for (const ws of this.wss?.clients ?? []) ws.terminate();
+    this.server.closeAllConnections();
   }
 
   private send(m: ToPlugin) { if (this.plugin?.readyState === 1) this.plugin.send(JSON.stringify(m)); }
@@ -114,6 +129,7 @@ class OwnerHub implements Bridge {
         this.handlersState = { names: m.names, error: m.error, at: new Date().toISOString() };
       }
     });
+    ws.on("error", (e) => this.o.log?.(`plugin connection: ${String(e)}`)); // unhandled, it would end the hub; close follows
     ws.on("close", () => {
       if (this.plugin !== ws) return;
       this.plugin = null; this.info = null;
@@ -123,18 +139,23 @@ class OwnerHub implements Bridge {
   }
 
   private keepLate({ id, cmd, key }: Job, result: WireResult) {
-    if (key) this.late = [...this.late, { id, cmd, key, at: Date.now(), result }].slice(-LATE_KEEP);
+    if (!key) return;
+    const summary = result.ok ? { ok: true, result: JSON.stringify(result.data ?? null).slice(0, 300) } : { ok: false, error: result.error };
+    const entry: LateResult = { id, cmd, key, at: Date.now(), summary, result: result.ok ? result : undefined };
+    this.late = [...this.late, entry].slice(-LATE_KEEP);
+    setTimeout(() => { entry.result = undefined; }, LATE_REUSE_MS).unref();
   }
   private takeLate(key: string): WireResult | undefined {
-    const hit = this.late.find((l) => l.key === key && l.result.ok && Date.now() - l.at < LATE_REUSE_MS);
+    const hit = this.late.find((l) => l.key === key && l.result);
     if (hit) this.late = this.late.filter((l) => l !== hit); // once: a third identical call is meant to run
     return hit?.result;
   }
 
   async call(cmd: string, args: Record<string, unknown>, timeoutMs = 120_000, signal?: AbortSignal): Promise<WireResult> {
+    this.o.onActivity?.(); // also for calls relayed from other sessions: they depend on this process
     if (!cmd) return fail("INVALID_INPUT", "cmd required");
     const deadline = Date.now() + timeoutMs;
-    const key = READS.includes(cmd) ? "" : JSON.stringify([cmd, args]);
+    const key = READS.includes(cmd) ? "" : createHash("sha1").update(JSON.stringify([cmd, args])).digest("hex"); // hashed: args can hold megabytes of image data
     if (key) {
       // a retry of a call that timed out: let the first run end, and take its result if it succeeded after all
       const earlier = [...this.jobs.values()].find((j) => j.abandoned && j.key === key);
@@ -165,11 +186,11 @@ class OwnerHub implements Bridge {
   }
   async status() {
     return {
-      server: { name: HUB_NAME, mode: this.mode, port: this.o.port, root: this.o.root ?? null, protectedPages: this.o.protectedPages, protocol: PROTOCOL_VERSION, mounts: this.mounts.size },
+      server: { name: HUB_NAME, version: this.o.version, pid: process.pid, mode: this.mode, port: this.o.port, root: this.o.root ?? null, protectedPages: this.o.protectedPages, protocol: PROTOCOL_VERSION, mounts: this.mounts.size },
       connected: !!this.plugin, plugin: this.info, handlers: this.handlersState,
       jobs: [...this.jobs.values()].map((j) => ({ id: j.id, cmd: j.cmd, state: j.abandoned ? "stopping" : "active", seconds: Math.round((Date.now() - j.startedAt) / 1000), progress: j.progress })),
       // jobs that ended after their caller had stopped waiting
-      late: this.late.map((l) => ({ id: l.id, cmd: l.cmd, at: new Date(l.at).toISOString(), ok: l.result.ok, ...(l.result.ok ? { result: JSON.stringify(l.result.data ?? null).slice(0, 300) } : { error: l.result.error }) })),
+      late: this.late.map((l) => ({ id: l.id, cmd: l.cmd, at: new Date(l.at).toISOString(), ...l.summary })),
     };
   }
   async mount(dir: string) {
@@ -195,6 +216,13 @@ class OwnerHub implements Bridge {
       return this.json(res, r, r.ok ? 200 : HTTP_STATUS[r.error.code]);
     }
     if (url.pathname === "/status") return this.json(res, await this.status());
+    if (url.pathname === "/handoff" && req.method === "POST") {
+      const b = JSON.parse(await this.body(req));
+      if (!isOlder(this.o.version, String(b?.version ?? ""))) return this.json(res, fail("INVALID_INPUT", `hub ${this.o.version} only steps down for a newer version`), 400);
+      if (this.jobs.size) return this.json(res, fail("INVALID_INPUT", "a job is running"), 409);
+      res.on("finish", () => this.stepDown());
+      return this.json(res, { ok: true, data: {} });
+    }
     if (url.pathname === "/reload" && req.method === "POST") { await this.reload(); return this.json(res, { ok: true, data: {} }); }
     if (url.pathname === "/mount" && req.method === "POST") {
       const b = JSON.parse(await this.body(req));
@@ -212,8 +240,12 @@ class OwnerHub implements Bridge {
     const p = normalize(join(baseDir, sub));
     if (!p.startsWith(baseDir + sep)) { res.writeHead(403, CORS); return res.end("forbidden"); }
     if (!existsSync(p) || !statSync(p).isFile()) { res.writeHead(404, CORS); return res.end("not found"); }
-    res.writeHead(200, { "content-type": TYPES[extname(p).toLowerCase()] ?? "application/octet-stream", ...CORS });
-    createReadStream(p).pipe(res);
+    const file = createReadStream(p);
+    file.once("error", (e) => { if (!res.headersSent) { res.writeHead(500, CORS); res.end(String(e)); } });
+    file.once("open", () => {
+      res.writeHead(200, { "content-type": TYPES[extname(p).toLowerCase()] ?? "application/octet-stream", ...CORS });
+      pipeline(file, res, () => {}); // unlike pipe, closes the file when the client leaves early
+    });
   }
 }
 
@@ -251,24 +283,68 @@ class RelayHub implements Bridge {
   async reload() { await this.post("/reload", {}); }
 }
 
-async function isOurHub(port: number) {
-  try { const r = await fetch(`http://127.0.0.1:${port}/status`, { signal: AbortSignal.timeout(1500) }); const s: any = await r.json(); return s?.server?.name === HUB_NAME; } catch { return false; }
+async function hubOn(port: number): Promise<HubState | null> {
+  try { const r = await fetch(`http://127.0.0.1:${port}/status`, { signal: AbortSignal.timeout(1500) }); const s: any = await r.json(); return s?.server?.name === HUB_NAME ? s : null; } catch { return null; }
 }
 
-// Start as owner; if the port is taken by our hub, relay. Re-checks so a relay can take over when the owner exits.
+const RETRY_MS = 3000; // nothing to wait on: a busy older hub, or another program on the port
+const OWNER_GONE_MS = 300; // lets a newer hub that is replacing the owner take the port first
+const TAKE_PORT_MS = 2000;
+
+// Start as owner; if the port is taken by our hub, relay. A relay takes over when the owner
+// exits, and replaces an owner older than itself: an old owner would load its old handlers into the plugin.
+// Only the owner is replaced; other old sessions keep working as relays of the new hub.
 export async function startBridge(o: HubOptions): Promise<{ get: () => Bridge }> {
   if (o.remote) { o.log?.(`hub remote → ${o.remote}`); const r = new RelayHub(o.remote.replace(/\/$/, ""), true); return { get: () => r }; }
-  let current: Bridge = new RelayHub(`http://127.0.0.1:${o.port}`);
-  const tryOwn = () => new Promise<boolean>((res) => {
+  const relay = new RelayHub(`http://127.0.0.1:${o.port}`);
+  let current: Bridge = relay;
+  const tryOwn = (opts = o) => new Promise<boolean>((res) => {
     const server = http.createServer();
     server.once("error", () => res(false));
-    server.listen(o.port, "127.0.0.1", () => { const hub = new OwnerHub(o, server); hub.attach(); current = hub; o.log?.(`hub owner on 127.0.0.1:${o.port}`); res(true); });
+    server.listen(o.port, "127.0.0.1", () => {
+      const hub = new OwnerHub(opts, server, () => { current = relay; o.log?.("a newer hub took over; relaying to it"); setTimeout(follow, OWNER_GONE_MS).unref(); });
+      hub.attach(); current = hub; o.log?.(`hub ${o.version} owner on 127.0.0.1:${o.port}`); res(true);
+    });
   });
+
+  let lastKept = "";
+  // true: look again soon
+  const replaceIfOlder = async (old: HubState): Promise<boolean> => {
+    if (old.server.version && !isOlder(old.server.version, o.version)) return false;
+    const listener = await listenerOn(o.port);
+    const plan = planReplacement(o.version, old, listener);
+    if (plan.how === "keep") { if (plan.why !== lastKept) o.log?.(`older hub kept for now: ${plan.why}`); lastKept = plan.why; return !!old.jobs?.length; }
+    if (plan.how === "handoff") {
+      const r = await fetch(`http://127.0.0.1:${o.port}/handoff`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ version: o.version }), signal: AbortSignal.timeout(5000) });
+      await r.arrayBuffer();
+      if (!r.ok) return true;
+    } else process.kill(listener!.pid, "SIGTERM");
+    o.log?.(`replacing older hub (${plan.why}, pid ${listener!.pid})`);
+    // keep what the old hub was told to protect: its settings came from another session's environment
+    const opts = { ...o, root: o.root ?? old.server.root ?? undefined, protectedPages: [...new Set([...o.protectedPages, ...(old.server.protectedPages ?? [])])] };
+    // no pause between tries: old relays also grab a free port
+    for (const end = Date.now() + TAKE_PORT_MS; Date.now() < end; await new Promise((r) => setImmediate(r))) if (await tryOwn(opts)) return false;
+    return true;
+  };
+  // A relay holds one idle connection to the owner instead of polling: it closes when the owner exits
+  // (and about once a minute, when Node drops a connection that sent no request).
+  const watchOwner = () => {
+    const s = net.connect(o.port, "127.0.0.1").unref();
+    s.on("error", () => {}).on("close", () => setTimeout(follow, OWNER_GONE_MS).unref()).resume();
+  };
+  async function follow() {
+    let again = true;
+    try {
+      const hub = await hubOn(o.port);
+      if (hub) again = await replaceIfOlder(hub); else await tryOwn();
+    } catch (e) { o.log?.(`hub check failed: ${String(e)}`); }
+    if (current.mode === "owner") return;
+    if (again) setTimeout(follow, RETRY_MS).unref(); else watchOwner();
+  }
+
   if (!(await tryOwn())) {
-    if (!(await isOurHub(o.port))) o.log?.(`port ${o.port} is used by another program; set NGA_PORT`);
-    else o.log?.(`hub relay → 127.0.0.1:${o.port}`);
-    const timer = setInterval(async () => { if (current.mode === "relay" && !(await isOurHub(o.port)) && (await tryOwn())) clearInterval(timer); }, 3000);
-    timer.unref();
+    await follow();
+    if (current.mode === "relay") o.log?.(`port ${o.port} is taken; relaying to the hub there (if it is another program, set NGA_PORT)`);
   }
   return { get: () => current };
 }
