@@ -33,6 +33,7 @@ Figma runs only one plugin at a time per file. Under DesignAgent, variables and 
 2. Figma desktop → Plugins → Development → **Import plugin from manifest…** → `figma-plugin/manifest.json`.
 3. Run Plugins → Development → **NGA Figma Bridge** and press **연결**. Keep the window open.
    - Do not run DesignAgent or other plugins at the same time (Figma rule).
+   - The first time, the window shows a 6-digit code. Tell it to Claude, which approves the plugin with `figma_pair`. This is needed once per machine: web pages can reach `127.0.0.1` too, so the hub only talks to plugins you approved. To undo it, delete `~/.config/nga-figma-bridge/paired.json`.
 
 Several Claude sessions share one hub: the first owns port 7777, later ones relay to it, and a relay takes over when the owner exits.
 
@@ -57,7 +58,7 @@ One-step install (Claude Code 2.1.275+):
 
 ## MCP tools
 
-`figma_status` `figma_pages` `figma_find` `figma_spec` `figma_screenshot` `figma_html` (file / url / html) `figma_image` `figma_batch` `figma_audit` `figma_tokens_apply` `figma_command` (any command below) `figma_exec` `figma_reload_handlers`. Usage rules live in `skills/nga-figma-bridge/SKILL.md`.
+`figma_status` `figma_pair` `figma_pages` `figma_find` `figma_spec` `figma_screenshot` `figma_html` (file / url / html) `figma_image` `figma_batch` `figma_audit` `figma_tokens_apply` `figma_command` (any command below) `figma_exec` `figma_reload_handlers`. Usage rules live in `skills/nga-figma-bridge/SKILL.md`.
 
 ## Figma on another machine
 
@@ -75,6 +76,7 @@ Set `NGA_HOST=<ssh host>` (or pass `--host`). `bun cli/selftest.ts` runs a live 
 
 ```sh
 bun cli/fb.ts status                                    # connection, plugin version, jobs in progress
+bun cli/fb.ts pair 123456                               # approve a new Figma plugin: the code its window shows
 bun cli/fb.ts pages
 bun cli/fb.ts find '{"page":"Design","name":"Home","deep":false}'
 bun cli/fb.ts spec '{"id":"12:345","depth":2}'
@@ -117,7 +119,7 @@ DesignAgent mapping:
 - Error codes:
   - `INVALID_INPUT`, `UNKNOWN_COMMAND`: CLI exit code 2.
   - `PLUGIN_OFFLINE`, `TIMEOUT`, `CANCELLED`: exit code 3.
-  - `PAGE_PROTECTED`: exit code 4.
+  - `PAGE_PROTECTED`, `FILE_CHANGED`: exit code 4.
   - `NOT_FOUND`: exit code 5.
   - `EXEC_UNSUPPORTED`: exit code 6.
   - `FONT_MISSING`: exit code 7.
@@ -127,6 +129,8 @@ DesignAgent mapping:
   - A job that cannot stop stays in `status` as `stopping`, then moves to `late`. An identical write call within 60 seconds of a late success gets that result once instead of running again.
   - The same cancel is sent when a relaying session goes away. When the plugin loses the hub, it stops its jobs by itself.
 - The plugin runs one command at a time. A second command waits in the queue.
+- `FILE_CHANGED`: a session stays with the Figma file it started with (compared by file name). When another window connects, its next call is refused until `figma_status` is called. Two files with the same name cannot be told apart.
+- Every command that can change the file is one undo step in Figma (`batch`, `html` and `exec` count as one), also when it failed half way.
 
 ## Limits (v0.3)
 
@@ -135,7 +139,9 @@ DesignAgent mapping:
 - `html`:
   - Not converted: `::before`/`::after` pseudo-elements, CSS `transform`, `grid` (placed with absolute coordinates), and inset shadows.
   - A flex container becomes auto-layout when it has no margins and no per-child `align-self`. Otherwise its children get absolute coordinates.
-- The hub only accepts requests whose Host is `127.0.0.1` or `localhost`. Control routes (`/rpc`, `/status`, `/reload`, `/mount`, `/handoff`) reject any request with an `Origin` header. `/plugin` and `/files` also allow `Origin: null`, which is the plugin UI.
+- The hub only accepts requests whose Host is `127.0.0.1` or `localhost`. Control routes (`/rpc`, `/status`, `/reload`, `/mount`, `/pair`, `/handoff`) reject any request with an `Origin` header. `/plugin` and `/files` also allow `Origin: null`, which is the plugin UI.
+- `/files` serves page assets only (html, css, js, json, images, fonts) from folders shared for a call, under a random id. Hidden files such as `.env` and `.git`, other file types, and links out of the folder are refused.
+- Other programs running as you on this machine are trusted: they can call the control routes.
 - `exec` can bypass the protected-page guard. Use the dedicated commands for anything that touches the original.
 - `exec` refuses synchronous Figma APIs that `documentAccess: dynamic-page` forbids (`node.mainComponent`, `figma.getNodeById`, `figma.currentPage = …` and others). Use their `*Async` forms. Figma would otherwise show a "Plugin error" toast. Pass `lint:false` for a false positive.
 

@@ -3,9 +3,9 @@
 // Owns: RPC dispatch (one job at a time), write guard for protected pages, UI round-trips,
 // and hot-reload of command handlers (handlers/*.js are bundled into code.js and, when the
 // sandbox allows `new Function`, replaced live by the server without reopening the plugin).
-const VERSION = '0.3.2';
+const VERSION = '0.3.3';
 const PROTOCOL = 1;
-const ERROR_CODES = ['INVALID_INPUT', 'UNKNOWN_COMMAND', 'NOT_FOUND', 'PAGE_PROTECTED', 'PLUGIN_OFFLINE', 'TIMEOUT', 'CANCELLED', 'EXEC_UNSUPPORTED', 'FONT_MISSING', 'UI_FAILED', 'INTERNAL'];
+const ERROR_CODES = ['INVALID_INPUT', 'UNKNOWN_COMMAND', 'NOT_FOUND', 'PAGE_PROTECTED', 'FILE_CHANGED', 'PLUGIN_OFFLINE', 'TIMEOUT', 'CANCELLED', 'EXEC_UNSUPPORTED', 'FONT_MISSING', 'UI_FAILED', 'INTERNAL'];
 
 figma.showUI(__html__, { visible: true, width: 260, height: 132, title: 'NGA Figma Bridge' });
 
@@ -142,6 +142,8 @@ function loadHandlers(files) {
 }
 
 // ---------- job queue: one command at a time ----------
+// commands that leave the file as it was; every other job becomes one undo step, also when it failed half way
+const NO_UNDO_STEP = ['ping', 'pages', 'page.set', 'nodes', 'find', 'spec', 'select', 'selection', 'screenshot', 'screenshots', 'audit', 'vars.list', 'tokens.values'];
 const queue = [];
 let running = false;
 async function pump() {
@@ -156,7 +158,8 @@ async function pump() {
     try { result = { ok: true, data: await dispatch(m.cmd, m.args || {}) }; }
     catch (e) { result = { ok: false, error: toWireError(e) }; }
     ctx.job = null;
-    figma.ui.postMessage({ type: 'result', id: m.id, result });
+    if (!NO_UNDO_STEP.includes(m.cmd)) figma.commitUndo();
+    figma.ui.postMessage({ type: 'result', id: m.id, result, file: figma.root.name, page: figma.currentPage.name });
   }
   running = false;
 }
@@ -172,6 +175,15 @@ function cancel(id) {
   // a page layout or fetch in the UI may never answer; only the running job can be waiting for one
   for (const p of uiPending.values()) p.reject(new BridgeError('CANCELLED', 'stopped on request while loading'));
   uiPending.clear();
+}
+
+// The key identifies this plugin to the hub; the UI makes it (this thread has no secure random) and it stays the
+// same for every file. autoConnect: the user left the bridge connected, so a reload picks up where it was.
+async function start(newKey) {
+  let key = await figma.clientStorage.getAsync('pairKey');
+  if (!key) { key = newKey; await figma.clientStorage.setAsync('pairKey', key); }
+  figma.ui.postMessage({ type: 'pairKey', key });
+  if (await figma.clientStorage.getAsync('autoConnect')) figma.ui.postMessage({ type: 'autoConnect' });
 }
 
 figma.ui.onmessage = (m) => {
@@ -192,11 +204,10 @@ figma.ui.onmessage = (m) => {
     if (m.ok) p.resolve(m.data); else p.reject(new BridgeError('UI_FAILED', m.error || 'ui task failed'));
     return;
   }
-  // remember whether the user left the bridge connected, so a plugin reload picks up where it was
-  if (m.type === 'uiLoaded') { figma.clientStorage.getAsync('autoConnect').then((on) => { if (on) figma.ui.postMessage({ type: 'autoConnect' }); }).catch(() => {}); return; }
+  if (m.type === 'uiLoaded') { start(m.newKey).catch(() => figma.ui.postMessage({ type: 'pairKey', key: m.newKey })); return; }
   if (m.type === 'autoConnect') { figma.clientStorage.setAsync('autoConnect', !!m.on).catch(() => {}); return; }
   if (m.type === 'uiReady') {
-    figma.ui.postMessage({ type: 'hello', version: VERSION, protocol: PROTOCOL, evalSupported, page: figma.currentPage.name, errorCodes: ERROR_CODES });
+    figma.ui.postMessage({ type: 'hello', version: VERSION, protocol: PROTOCOL, evalSupported, file: figma.root.name, page: figma.currentPage.name, errorCodes: ERROR_CODES });
   }
 };
 

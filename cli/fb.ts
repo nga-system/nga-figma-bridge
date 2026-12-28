@@ -3,10 +3,11 @@
 //   bun cli/fb.ts status
 //   bun cli/fb.ts <cmd> ['{"json":"args"}'] [--timeout 120000] [--out file.png] [--host <ssh host>]
 //   bun cli/fb.ts tokens.apply '{"ids":[...]}' --preset example       (loads presets/example.json, or a .json path, into args.preset)
+//   bun cli/fb.ts pair <code>                                         (approve a new Figma plugin; its window shows the code)
 //   bun cli/fb.ts put <local file> <path under server root>           (scp helper)
 //   bun cli/fb.ts reload                                              (push handlers to the plugin now)
 // env: NGA_HOST (ssh host running Figma + hub; required unless --host), NGA_PORT (default 7777)
-// exit codes: 0 ok · 2 invalid input / unknown command · 3 offline / timeout · 4 page protected · 5 not found · 1 other
+// exit codes: 0 ok · 2 invalid input / unknown command · 3 offline / timeout · 4 page protected / file changed · 5 not found · 1 other
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { EXIT_CODE, isErrorCode, type WireResult } from "../mcp/src/protocol";
@@ -38,6 +39,12 @@ if (cmd === "status") {
 if (cmd === "reload") {
   console.log(ssh(`curl -s -m 10 -X POST http://127.0.0.1:${port}/reload`).out);
   process.exit(0);
+}
+if (cmd === "pair") {
+  if (!rawArgs) die("usage: pair <6-digit code shown in the NGA Figma Bridge window>", 2);
+  const r = ssh(`curl -s -m 10 -X POST --data-binary @- http://127.0.0.1:${port}/pair`, JSON.stringify({ code: rawArgs }));
+  console.log(r.out);
+  process.exit(r.out.includes('"ok":true') ? 0 : 1);
 }
 if (cmd === "put") {
   const [, local, remote] = argv;

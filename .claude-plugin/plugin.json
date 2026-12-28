@@ -1,6 +1,6 @@
 {
   "name": "nga-figma-bridge",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Drive Figma from Claude Code: read/edit nodes, render HTML into frames, variables and token presets, hot-reloadable commands. Pairs with the NGA Figma Bridge Figma plugin.",
   "author": {
     "name": "NextGenAI"
