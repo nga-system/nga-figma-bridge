@@ -83,9 +83,9 @@ for (const key of ['fills', 'strokes']) {
 }
 
 // pick the closest installed style of a family for a CSS weight
-let fontCache = null;
-async function fonts() {
-  if (!fontCache) fontCache = await figma.listAvailableFontsAsync();
+let fontCache = null; // the promise, so parallel lookups share one request
+function fonts() {
+  if (!fontCache) fontCache = figma.listAvailableFontsAsync().catch((e) => { fontCache = null; throw e; });
   return fontCache;
 }
 const WEIGHT = { thin: 100, hairline: 100, extralight: 200, ultralight: 200, light: 300, regular: 400, normal: 400, book: 400, medium: 500, semibold: 600, demibold: 600, bold: 700, extrabold: 800, ultrabold: 800, black: 900, heavy: 900 };

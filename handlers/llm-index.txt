@@ -1,6 +1,6 @@
 # nga-figma-bridge/handlers
 ROLE: plugin commands · hot-reloadable command handlers (H.register) run in the Figma sandbox
-Each file runs with H, ctx, figma in scope. Bundled into figma-plugin/code.js by build.ts and pushed live by the hub when eval is allowed. Writes must go through ctx.writable / ctx.assertWritable.
+Each file runs with H, ctx, figma in scope. Bundled into figma-plugin/code.js by build.ts and pushed live by the hub when eval is allowed. Writes must go through ctx.writable / ctx.assertWritable. Long loops must await ctx.checkpoint(note) so a job can be stopped.
 
 ## files
 00-read.js: pages, page.set, nodes, find, spec (id | ids, fields, maxNodes, hidden; names for styles/variables/components), select, selection, screenshot, screenshots, audit; ctx.pool
@@ -11,4 +11,4 @@ Each file runs with H, ctx, figma in scope. Bundled into figma-plugin/code.js by
 12-image.js: image — files via hub URL → createImage → fill / rectangle / hash (+test)
 20-vars.js: vars.list, vars.ensure, vars.bind, vars.mode, tokens.values, tokens.apply, fit.textBoxes
 29-layout.js: extractLayout source (runs in the page iframe; sent to ui.html per html call) → ctx.layoutScript
-30-html.js: html (layout tree → frames/text/images/svg, replaceId)
+30-html.js: html (layout tree → frames/text/images/svg, replaceId; auto-layout is set after the children; removes its frame on failure) (+test)

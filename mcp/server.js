@@ -24721,9 +24721,10 @@ import { fileURLToPath } from "node:url";
 
 // src/hub.ts
 import http from "node:http";
+import https from "node:https";
 import { readdirSync, readFileSync, existsSync, statSync, createReadStream, watch } from "node:fs";
 import { join, normalize, extname, dirname, basename, resolve, sep } from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 // node_modules/ws/wrapper.mjs
 var import_stream = __toESM(require_stream(), 1);
@@ -24744,6 +24745,7 @@ var ERROR_CODES = [
   "PAGE_PROTECTED",
   "PLUGIN_OFFLINE",
   "TIMEOUT",
+  "CANCELLED",
   "EXEC_UNSUPPORTED",
   "FONT_MISSING",
   "UI_FAILED",
@@ -24756,6 +24758,7 @@ var HTTP_STATUS = {
   PAGE_PROTECTED: 403,
   PLUGIN_OFFLINE: 503,
   TIMEOUT: 504,
+  CANCELLED: 409,
   EXEC_UNSUPPORTED: 501,
   FONT_MISSING: 422,
   UI_FAILED: 500,
@@ -24775,6 +24778,26 @@ function isRequestAllowed(surface, origin, host) {
     return false;
   return origin === undefined || surface === "plugin" && origin === "null";
 }
+var STOP_GRACE_MS = 2000;
+var LATE_REUSE_MS = 60000;
+var LATE_KEEP = 10;
+var RELAY_MARGIN_MS = 15000;
+var READS = ["ping", "pages", "nodes", "find", "spec", "selection", "screenshot", "screenshots", "audit", "vars.list"];
+function waitFor(p, ms, signal) {
+  return new Promise((res) => {
+    const end = (v) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", stop);
+      res(v);
+    };
+    const stop = () => end();
+    const timer = setTimeout(stop, ms);
+    if (signal?.aborted)
+      return end();
+    signal?.addEventListener("abort", stop);
+    p.then(end);
+  });
+}
 
 class OwnerHub {
   o;
@@ -24785,7 +24808,9 @@ class OwnerHub {
   handlersState = { names: [] };
   jobs = new Map;
   mounts = new Map;
+  late = [];
   seq = 0;
+  boot = randomUUID().slice(0, 4);
   constructor(o, server) {
     this.o = o;
     this.server = server;
@@ -24844,10 +24869,11 @@ class OwnerHub {
         const j = this.jobs.get(m.id);
         if (!j)
           return;
-        clearTimeout(j.timer);
         this.jobs.delete(m.id);
-        const r = m.result;
-        j.resolve(r.ok || isErrorCode(r.error?.code) ? r : fail("INTERNAL", JSON.stringify(r).slice(0, 500)));
+        const r = m.result.ok || isErrorCode(m.result.error?.code) ? m.result : fail("INTERNAL", JSON.stringify(m.result).slice(0, 500));
+        if (j.abandoned)
+          this.keepLate(j, r);
+        j.finish(r);
       } else if (m.type === "progress") {
         const j = this.jobs.get(m.id);
         if (j)
@@ -24861,27 +24887,60 @@ class OwnerHub {
         return;
       this.plugin = null;
       this.info = null;
-      for (const j of this.jobs.values()) {
-        clearTimeout(j.timer);
-        j.resolve(fail("PLUGIN_OFFLINE", `plugin disconnected during ${j.cmd}`));
-      }
+      for (const j of this.jobs.values())
+        j.finish(fail("PLUGIN_OFFLINE", `plugin disconnected during ${j.cmd}; it may have changed the file before it stopped, so check before retrying`));
       this.jobs.clear();
     });
   }
-  call(cmd, args, timeoutMs = 120000) {
+  keepLate({ id, cmd, key }, result) {
+    if (key)
+      this.late = [...this.late, { id, cmd, key, at: Date.now(), result }].slice(-LATE_KEEP);
+  }
+  takeLate(key) {
+    const hit = this.late.find((l) => l.key === key && l.result.ok && Date.now() - l.at < LATE_REUSE_MS);
+    if (hit)
+      this.late = this.late.filter((l) => l !== hit);
+    return hit?.result;
+  }
+  async call(cmd, args, timeoutMs = 120000, signal) {
     if (!cmd)
-      return Promise.resolve(fail("INVALID_INPUT", "cmd required"));
+      return fail("INVALID_INPUT", "cmd required");
+    const deadline = Date.now() + timeoutMs;
+    const key = READS.includes(cmd) ? "" : JSON.stringify([cmd, args]);
+    if (key) {
+      const earlier = [...this.jobs.values()].find((j) => j.abandoned && j.key === key);
+      if (earlier && !await waitFor(earlier.done, timeoutMs, signal))
+        return fail("TIMEOUT", `the same call sent earlier (job ${earlier.id}) is still running in Figma, so it was not sent again`);
+      const late = this.takeLate(key);
+      if (late)
+        return late;
+    }
     if (!this.plugin)
-      return Promise.resolve(fail("PLUGIN_OFFLINE", "NGA Figma Bridge plugin is not connected — open it in Figma (Plugins → NGA Figma Bridge) and press 연결"));
-    const id = `j${++this.seq}`;
-    return new Promise((resolveP) => {
-      const timer = setTimeout(() => {
-        this.jobs.delete(id);
-        resolveP(fail("TIMEOUT", `no reply in ${timeoutMs}ms; job ${id} may still be running in Figma`));
-      }, timeoutMs);
-      this.jobs.set(id, { id, cmd, startedAt: Date.now(), resolve: resolveP, timer });
-      this.send({ type: "rpc", id, cmd, args });
+      return fail("PLUGIN_OFFLINE", "NGA Figma Bridge plugin is not connected — open it in Figma (Plugins → NGA Figma Bridge) and press 연결");
+    const id = `j${this.boot}-${++this.seq}`;
+    let finish = () => {};
+    const done = new Promise((r) => {
+      finish = r;
     });
+    const job = { id, cmd, key, startedAt: Date.now(), abandoned: false, done, finish };
+    this.jobs.set(id, job);
+    this.send({ type: "rpc", id, cmd, args });
+    const reply = await waitFor(done, Math.max(0, deadline - Date.now()), signal);
+    if (reply)
+      return reply;
+    this.send({ type: "cancel", id });
+    const last = await waitFor(done, STOP_GRACE_MS);
+    if (last && (last.ok || last.error.code !== "CANCELLED")) {
+      if (signal?.aborted)
+        this.keepLate(job, last);
+      return last;
+    }
+    const why = signal?.aborted ? "the caller gave up" : `no reply in ${timeoutMs}ms`;
+    if (last && !last.ok)
+      return fail("TIMEOUT", `${why}; job ${id} stopped: ${last.error.message}`);
+    if (this.jobs.has(id))
+      job.abandoned = true;
+    return fail("TIMEOUT", `${why}; job ${id} was told to stop but is still running in Figma. figma_status lists it under jobs, then under late when it ends. Sending the same call again waits for it instead of running twice`);
   }
   async status() {
     return {
@@ -24889,7 +24948,8 @@ class OwnerHub {
       connected: !!this.plugin,
       plugin: this.info,
       handlers: this.handlersState,
-      jobs: [...this.jobs.values()].map((j) => ({ id: j.id, cmd: j.cmd, seconds: Math.round((Date.now() - j.startedAt) / 1000), progress: j.progress }))
+      jobs: [...this.jobs.values()].map((j) => ({ id: j.id, cmd: j.cmd, state: j.abandoned ? "stopping" : "active", seconds: Math.round((Date.now() - j.startedAt) / 1000), progress: j.progress })),
+      late: this.late.map((l) => ({ id: l.id, cmd: l.cmd, at: new Date(l.at).toISOString(), ok: l.result.ok, ...l.result.ok ? { result: JSON.stringify(l.result.data ?? null).slice(0, 300) } : { error: l.result.error } }))
     };
   }
   async mount(dir) {
@@ -24930,7 +24990,12 @@ class OwnerHub {
       }
       if (b?.v != null && b.v !== PROTOCOL_VERSION)
         return this.json(res, fail("INVALID_INPUT", `protocol v${b.v} unsupported`), 400);
-      const r = await this.call(String(b?.cmd ?? ""), b?.args ?? {}, b?.timeoutMs);
+      const gone = new AbortController;
+      res.on("close", () => {
+        if (!res.writableEnded)
+          gone.abort();
+      });
+      const r = await this.call(String(b?.cmd ?? ""), b?.args ?? {}, b?.timeoutMs, gone.signal);
       return this.json(res, r, r.ok ? 200 : HTTP_STATUS[r.error.code]);
     }
     if (url.pathname === "/status")
@@ -24987,12 +25052,25 @@ class RelayHub {
     const r = await fetch(`${this.base}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     return r.json();
   }
-  async call(cmd, args, timeoutMs = 120000) {
-    try {
-      return await this.post("/rpc", { v: PROTOCOL_VERSION, cmd, args, timeoutMs });
-    } catch (e) {
-      return fail("PLUGIN_OFFLINE", `hub ${this.base} unreachable (${String(e)})`);
-    }
+  call(cmd, args, timeoutMs = 120000, signal) {
+    return new Promise((res) => {
+      const limit = AbortSignal.timeout(timeoutMs + RELAY_MARGIN_MS);
+      const req = (this.base.startsWith("https:") ? https : http).request(`${this.base}/rpc`, { method: "POST", headers: { "content-type": "application/json" }, signal: signal ? AbortSignal.any([signal, limit]) : limit }, (r) => {
+        const chunks = [];
+        r.on("data", (c) => chunks.push(c));
+        r.on("error", lost);
+        r.on("end", () => {
+          try {
+            res(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+          } catch (e) {
+            lost(e);
+          }
+        });
+      });
+      const lost = (e) => res(e.code === "ECONNREFUSED" ? fail("PLUGIN_OFFLINE", `hub ${this.base} unreachable (${String(e)})`) : limit.aborted || signal?.aborted ? fail("TIMEOUT", `stopped waiting for hub ${this.base}; the job was told to stop`) : fail("PLUGIN_OFFLINE", `connection to hub ${this.base} lost during ${cmd} (${String(e)}); it may have changed the file, so check before retrying`));
+      req.on("error", lost);
+      req.end(JSON.stringify({ v: PROTOCOL_VERSION, cmd, args, timeoutMs }));
+    });
   }
   async status() {
     try {
@@ -25053,7 +25131,7 @@ async function startBridge(o) {
 var fileForHtml = (file) => ({ dir: dirname(resolve(file)), name: basename(file) });
 
 // src/server.ts
-var VERSION = "0.3.0";
+var VERSION = "0.3.1";
 var HERE = dirname2(fileURLToPath(import.meta.url));
 var ROOT = [resolve2(HERE, ".."), resolve2(HERE, "../..")].find((d) => existsSync2(join2(d, "handlers"))) ?? resolve2(HERE, "..");
 var log = (m) => process.stderr.write(`[nga-figma-bridge] ${m}
@@ -25074,13 +25152,13 @@ if (process.argv[2] === "serve") {
   const server = new McpServer({ name: "nga-figma-bridge", version: VERSION });
   const text = (v) => ({ content: [{ type: "text", text: typeof v === "string" ? v : JSON.stringify(v) }] });
   const reply = (r) => r.ok ? text(r.data) : { ...text({ error: r.error }), isError: true };
-  const run = async (cmd, args, timeoutMs) => reply(await bridge().call(cmd, args, timeoutMs));
+  const run = async ({ signal }, cmd, args, timeoutMs) => reply(await bridge().call(cmd, args, timeoutMs, signal));
   const loadPreset = (p) => {
     const file = isAbsolute(p) || p.endsWith(".json") ? resolve2(p) : join2(ROOT, "presets", `${p}.json`);
     return JSON.parse(readFileSync2(file, "utf8"));
   };
-  const shootMany = async (ids, args, outDir, timeoutMs) => {
-    const r = await bridge().call("screenshots", { ...args, ids }, timeoutMs);
+  const shootMany = async ({ signal }, ids, args, outDir, timeoutMs) => {
+    const r = await bridge().call("screenshots", { ...args, ids }, timeoutMs, signal);
     if (!r.ok)
       return reply(r);
     const shots = r.data.shots;
@@ -25100,29 +25178,29 @@ if (process.argv[2] === "serve") {
     });
     return { content: [...images, { type: "text", text: JSON.stringify(meta) }] };
   };
-  const timeout = number2().int().positive().optional().describe("ms to wait for Figma (default 120000)");
+  const timeout = number2().int().positive().optional().describe("ms to wait for Figma (default 120000); after that the job is told to stop");
   const any = record(string2(), unknown());
-  server.registerTool("figma_status", { description: "Hub and Figma plugin connection state, plugin version, loaded handlers, running jobs with progress. Call first; if connected=false ask the user to open Plugins → NGA Figma Bridge in Figma and press 연결." }, async () => text(await bridge().status()));
+  server.registerTool("figma_status", { description: "Hub and Figma plugin connection state, plugin version, loaded handlers, running jobs with progress, and late: jobs that ended after their call had timed out. Call first; if connected=false ask the user to open Plugins → NGA Figma Bridge in Figma and press 연결." }, async () => text(await bridge().status()));
   server.registerTool("figma_command", {
     description: "Run any NGA Figma Bridge command. Read: ping pages page.set nodes find spec select selection screenshot screenshots audit · Edit: resize move rename delete clone reparent radius fill stroke text text.create autolayout frame set style.apply image · Components: component.create instance.create instance.swapIn instance.props · Variables: vars.list vars.ensure vars.bind vars.mode tokens.values tokens.apply fit.textBoxes · Render: html · Control: batch exec. Writes to protected pages fail with PAGE_PROTECTED.",
     inputSchema: { cmd: string2(), args: any.optional(), timeoutMs: timeout }
-  }, async ({ cmd, args, timeoutMs }) => run(cmd, args ?? {}, timeoutMs));
-  server.registerTool("figma_pages", { description: "List pages: id, name, whether it is current or protected." }, async () => run("pages", {}));
+  }, async ({ cmd, args, timeoutMs }, extra) => run(extra, cmd, args ?? {}, timeoutMs));
+  server.registerTool("figma_pages", { description: "List pages: id, name, whether it is current or protected." }, async (extra) => run(extra, "pages", {}));
   server.registerTool("figma_find", {
     description: "Find nodes under a page or a node. parent (node id) limits the search to that subtree and is much faster than a whole page. name is a regular expression, text matches text content, type is a node type such as TEXT or INSTANCE, deep=false looks at direct children only, limit defaults to 500.",
     inputSchema: { page: string2().optional(), parent: string2().optional(), name: string2().optional(), text: string2().optional(), type: string2().optional(), deep: boolean2().optional(), limit: number2().int().optional() }
-  }, async (a) => run("find", a));
+  }, async (a, extra) => run(extra, "find", a));
   server.registerTool("figma_spec", {
     description: 'Node tree: geometry, fills, strokes, effects, radius, text (with runs when mixed), auto-layout and grid, sizing, constraints, style and variable names, component properties. Only non-default values are listed; children of hidden nodes are left out unless hidden=true. Pass ids to read several nodes in one call, depth to limit levels (-1 = all), fields (e.g. ["text","layout"]) to read only those keys (much faster; add "width" for x y width height), maxNodes to cap the reply (default 300; truncated=true and childCount show where it was cut, so read those nodes next).',
     inputSchema: { id: string2().optional(), ids: array(string2()).min(1).optional(), depth: number2().int().optional(), fields: array(string2()).optional(), maxNodes: number2().int().positive().optional(), hidden: boolean2().optional() }
-  }, async (a) => run("spec", a));
+  }, async (a, extra) => run(extra, "spec", a));
   server.registerTool("figma_screenshot", {
     description: "Export nodes as images and return them. Use id for one node, or ids (up to 20) to get several in one call instead of calling repeatedly. out saves the single image to a file; outDir saves each of ids as <id>.png/.jpg there. maxSide caps the longest side (default 4096 for id, 1600 for ids).",
     inputSchema: { id: string2().optional(), ids: array(string2()).min(1).max(20).optional(), outDir: string2().optional(), scale: number2().positive().optional(), maxSide: number2().int().optional(), format: _enum(["PNG", "JPG"]).optional(), out: string2().optional(), timeoutMs: timeout }
-  }, async ({ out, outDir, ids, timeoutMs, ...a }) => {
+  }, async ({ out, outDir, ids, timeoutMs, ...a }, extra) => {
     if (ids)
-      return shootMany(ids, a, outDir, timeoutMs);
-    const r = await bridge().call("screenshot", a, timeoutMs);
+      return shootMany(extra, ids, a, outDir, timeoutMs);
+    const r = await bridge().call("screenshot", a, timeoutMs, extra.signal);
     if (!r.ok)
       return reply(r);
     const d = r.data;
@@ -25147,7 +25225,7 @@ if (process.argv[2] === "serve") {
       layoutTimeoutMs: number2().int().optional(),
       timeoutMs: timeout
     }
-  }, async ({ file, timeoutMs, ...a }) => {
+  }, async ({ file, timeoutMs, ...a }, extra) => {
     const args = { ...a };
     if (file) {
       const { dir, name } = fileForHtml(file);
@@ -25159,7 +25237,7 @@ if (process.argv[2] === "serve") {
       else
         args.url = `${await b.mount(dir)}${encodeURIComponent(name)}`;
     }
-    return run("html", args, timeoutMs ?? 600000);
+    return run(extra, "html", args, timeoutMs ?? 600000);
   });
   server.registerTool("figma_image", {
     description: "Put local PNG/JPG/GIF files into Figma. Never send image bytes or base64 through figma_exec; use this. Each image: file (local path) plus id (fill that node), or parent/page (create a rectangle; x y width height name), or neither (register only, returns hash for use in fills). Send all images in one call. Max 4096px per side.",
@@ -25178,7 +25256,7 @@ if (process.argv[2] === "serve") {
       })).min(1),
       timeoutMs: timeout
     }
-  }, async ({ images, timeoutMs }) => {
+  }, async ({ images, timeoutMs }, extra) => {
     const missing = images.map((i) => resolve2(i.file)).filter((f) => !existsSync2(f) || !statSync2(f).isFile());
     if (missing.length)
       return reply({ ok: false, error: { code: "INVALID_INPUT", message: `file not found: ${missing.join(", ")}` } });
@@ -25189,30 +25267,30 @@ if (process.argv[2] === "serve") {
       const { dir, name } = fileForHtml(file);
       return { ...rest, url: `${await b.mount(dir)}${encodeURIComponent(name)}` };
     }));
-    return run("image", { images: args }, timeoutMs ?? 600000);
+    return run(extra, "image", { images: args }, timeoutMs ?? 600000);
   });
   server.registerTool("figma_batch", {
     description: 'Run many commands in one call, in order. Prefer this over repeated calls and over figma_exec. ops: [{cmd, args, as?}] with any figma_command command. A later op can use an earlier result: "$0.id" is the id returned by op 0, "$card.id" the id returned by the op with as:"card". Example: [{cmd:"frame",as:"card",args:{page:"Design",name:"Card",width:320,height:200}},{cmd:"autolayout",args:{id:"$card.id",mode:"VERTICAL",gap:8,padding:16}},{cmd:"text.create",args:{parent:"$card.id",chars:"Title",fontSize:20}}]. Each op reports ok or error; stopOnError stops at the first failure (earlier ops stay applied).',
     inputSchema: { ops: array(object2({ cmd: string2(), args: any.optional(), as: string2().optional() })).min(1), stopOnError: boolean2().optional(), timeoutMs: timeout }
-  }, async ({ timeoutMs, ...a }) => run("batch", a, timeoutMs ?? 600000));
+  }, async ({ timeoutMs, ...a }, extra) => run(extra, "batch", a, timeoutMs ?? 600000));
   server.registerTool("figma_audit", {
     description: "Audit a page or nodes: fonts in use, raw (unbound) colors with samples, text overflow.",
     inputSchema: { page: string2().optional(), ids: array(string2()).optional(), timeoutMs: timeout }
-  }, async ({ timeoutMs, ...a }) => run("audit", a, timeoutMs ?? 600000));
+  }, async ({ timeoutMs, ...a }, extra) => run(extra, "audit", a, timeoutMs ?? 600000));
   server.registerTool("figma_tokens_apply", {
     description: "Create variables from a token preset and bind them (modes, fonts, colors, radius, spacing, type). preset: bundled name (e.g. example) or a JSON file path.",
     inputSchema: { preset: string2(), ids: array(string2()).optional(), page: string2().optional(), steps: array(_enum(["modes", "fonts", "bind"])).optional(), timeoutMs: timeout }
-  }, async ({ preset, timeoutMs, ...a }) => {
+  }, async ({ preset, timeoutMs, ...a }, extra) => {
     try {
-      return await run("tokens.apply", { ...a, preset: loadPreset(preset) }, timeoutMs ?? 600000);
+      return await run(extra, "tokens.apply", { ...a, preset: loadPreset(preset) }, timeoutMs ?? 600000);
     } catch (e) {
       return { ...text({ error: { code: "INVALID_INPUT", message: `preset ${preset}: ${String(e)}` } }), isError: true };
     }
   });
   server.registerTool("figma_exec", {
-    description: "Last resort when no command fits (see figma_batch, figma_image, figma_command): run JS in the plugin sandbox (async body; `figma`, `ctx` in scope; return a JSON value). Bypasses the page guard — never write to protected pages with it.",
+    description: "Last resort when no command fits (see figma_batch, figma_image, figma_command): run JS in the plugin sandbox (async body; `figma`, `ctx` in scope; return a JSON value). In long loops call `await ctx.checkpoint()` so the job can be stopped. Bypasses the page guard — never write to protected pages with it.",
     inputSchema: { code: string2(), timeoutMs: timeout }
-  }, async ({ code, timeoutMs }) => run("exec", { code }, timeoutMs));
+  }, async ({ code, timeoutMs }, extra) => run(extra, "exec", { code }, timeoutMs));
   server.registerTool("figma_reload_handlers", { description: "Push handlers/*.js to the plugin now (also happens automatically on file change)." }, async () => {
     await bridge().reload();
     return text(await bridge().status());

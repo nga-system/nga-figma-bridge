@@ -28,10 +28,19 @@ H.register('batch', async (a) => {
   if (!Array.isArray(a.ops)) ctx.fail('INVALID_INPUT', 'ops: array of {cmd,args} required');
   const results = [];
   const names = {};
+  // a stopped batch cannot return its results, so the error names what is already in the file
+  const applied = () => {
+    const ids = results.flatMap((r, i) => (r.ok && r.data && r.data.id ? [`$${i}=${r.data.id}`] : []));
+    return `${results.length} of ${a.ops.length} ops ran and stay applied${ids.length ? ` (${ids.join(' ').slice(0, 1500)})` : ''}`;
+  };
   for (const [i, op] of a.ops.entries()) {
     if (i % 10 === 0) ctx.progress(i, a.ops.length, op && op.cmd);
+    await ctx.checkpoint(applied());
     try { results.push({ ok: true, data: await ctx.call(op.cmd, resolveRefs(op.args || {}, results, names)) }); }
-    catch (e) { results.push({ ok: false, error: { code: (e && e.code) || 'INTERNAL', message: String((e && e.message) || e).slice(0, 2000) } }); }
+    catch (e) {
+      if (e && e.code === 'CANCELLED') ctx.fail('CANCELLED', `op ${i} (${op.cmd}): ${e.message}; ${applied()}`);
+      results.push({ ok: false, error: { code: (e && e.code) || 'INTERNAL', message: String((e && e.message) || e).slice(0, 2000) } });
+    }
     if (op && op.as) names[op.as] = i;
     if (!results[i].ok && a.stopOnError) break;
   }

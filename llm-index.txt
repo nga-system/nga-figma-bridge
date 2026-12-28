@@ -10,7 +10,7 @@ handlers/ → llm-index.txt
 mcp/ → llm-index.txt
 presets/ → example.json: sample token preset (colors, layout per Desktop/Tablet/Mobile, font map) for tokens.apply
 skills/ → nga-figma-bridge/SKILL.md: how Claude uses the figma_* tools, connect flow, rules, remote mode
-test/ → handlers.test.ts: handler logic against a fake figma (`bun test`)
+test/ → handlers.test.ts: handler logic against a fake figma; hub.test.ts: hub + plugin core over a real WebSocket (timeouts, cancel, retries) (`bun test`)
 
 ## files
 LICENSE: MIT

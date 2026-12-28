@@ -3,9 +3,9 @@
 // Owns: RPC dispatch (one job at a time), write guard for protected pages, UI round-trips,
 // and hot-reload of command handlers (handlers/*.js are bundled into code.js and, when the
 // sandbox allows `new Function`, replaced live by the server without reopening the plugin).
-const VERSION = '0.3.0';
+const VERSION = '0.3.1';
 const PROTOCOL = 1;
-const ERROR_CODES = ['INVALID_INPUT', 'UNKNOWN_COMMAND', 'NOT_FOUND', 'PAGE_PROTECTED', 'PLUGIN_OFFLINE', 'TIMEOUT', 'EXEC_UNSUPPORTED', 'FONT_MISSING', 'UI_FAILED', 'INTERNAL'];
+const ERROR_CODES = ['INVALID_INPUT', 'UNKNOWN_COMMAND', 'NOT_FOUND', 'PAGE_PROTECTED', 'PLUGIN_OFFLINE', 'TIMEOUT', 'CANCELLED', 'EXEC_UNSUPPORTED', 'FONT_MISSING', 'UI_FAILED', 'INTERNAL'];
 
 figma.showUI(__html__, { visible: true, width: 260, height: 132, title: 'NGA Figma Bridge' });
 
@@ -28,8 +28,15 @@ const ctx = {
   VERSION, BridgeError, fail,
   protectedPages: [], // set by the hub (NGA_PROTECTED)
   job: null,
+  cancelled: false, // the hub asked the running job to stop
   progress(done, total, label) {
     if (ctx.job) figma.ui.postMessage({ type: 'progress', id: ctx.job, done, total, label });
+  },
+  // Long loops await this. At most every 200ms it lets Figma deliver messages (a cancel cannot arrive
+  // otherwise) and redraw, then stops the job when asked to. note tells the caller what the stop leaves behind.
+  async checkpoint(note) {
+    if (Date.now() - lastYield >= 200) { await new Promise((r) => setTimeout(r, 0)); lastYield = Date.now(); }
+    if (ctx.cancelled) fail('CANCELLED', `stopped on request${note ? `; ${note}` : ''}`);
   },
   rgb(hex) {
     const h = hex.replace('#', '');
@@ -88,6 +95,7 @@ const ctx = {
   },
   call(cmd, args) { return dispatch(cmd, args || {}); },
 };
+let lastYield = 0;
 let uiSeq = 0;
 const uiPending = new Map();
 
@@ -142,6 +150,8 @@ async function pump() {
   while (queue.length) {
     const m = queue.shift();
     ctx.job = m.id;
+    ctx.cancelled = false;
+    lastYield = Date.now();
     let result;
     try { result = { ok: true, data: await dispatch(m.cmd, m.args || {}) }; }
     catch (e) { result = { ok: false, error: toWireError(e) }; }
@@ -151,9 +161,23 @@ async function pump() {
   running = false;
 }
 
+// id: one job · no id: every job (the hub connection is gone, so nobody is waiting for the results)
+function cancel(id) {
+  for (const m of queue.filter((x) => !id || x.id === id)) {
+    queue.splice(queue.indexOf(m), 1);
+    figma.ui.postMessage({ type: 'result', id: m.id, result: { ok: false, error: { code: 'CANCELLED', message: 'never started; nothing was changed' } } });
+  }
+  if (!ctx.job || (id && id !== ctx.job)) return;
+  ctx.cancelled = true;
+  // a page layout or fetch in the UI may never answer; only the running job can be waiting for one
+  for (const p of uiPending.values()) p.reject(new BridgeError('CANCELLED', 'stopped on request while loading'));
+  uiPending.clear();
+}
+
 figma.ui.onmessage = (m) => {
   if (!m || !m.type) return;
   if (m.type === 'rpc') { queue.push(m); pump(); return; }
+  if (m.type === 'cancel') { cancel(m.id); return; }
   if (m.type === 'config') { if (Array.isArray(m.protectedPages)) ctx.protectedPages = m.protectedPages; return; }
   if (m.type === 'handlers') {
     if (!evalSupported) { figma.ui.postMessage({ type: 'handlersLoaded', names: H.names(), error: 'eval unsupported; using bundled handlers' }); return; }
@@ -183,6 +207,8 @@ figma.ui.onmessage = (m) => {
 // Runs inside the plugin (H, ctx, figma in scope). Hot-reloadable.
 
 // run fn over items, at most `size` at a time; every item settles to { ok, data } | { ok, error }
+if (!ctx.checkpoint) ctx.checkpoint = async () => {}; // plugin core older than 0.3.1 cannot cancel
+
 ctx.pool = async (items, size, fn) => {
   const out = new Array(items.length);
   let next = 0;
@@ -190,7 +216,10 @@ ctx.pool = async (items, size, fn) => {
     while (next < items.length) {
       const i = next++;
       try { out[i] = { ok: true, data: await fn(items[i], i) }; }
-      catch (e) { out[i] = { ok: false, error: { code: (e && e.code) || 'INTERNAL', message: String((e && e.message) || e).slice(0, 500) } }; }
+      catch (e) {
+        if (e && e.code === 'CANCELLED') { next = items.length; throw e; }
+        out[i] = { ok: false, error: { code: (e && e.code) || 'INTERNAL', message: String((e && e.message) || e).slice(0, 500) } };
+      }
     }
   };
   await Promise.all(Array.from({ length: Math.min(size, items.length) }, worker));
@@ -419,7 +448,7 @@ H.register('screenshot', (a) => shoot(a.id, a, 4096));
 // several nodes in one call (longest side 1600 by default); one bad id does not lose the others
 H.register('screenshots', async (a) => {
   if (!Array.isArray(a.ids) || !a.ids.length) ctx.fail('INVALID_INPUT', 'ids: array required');
-  const shots = await ctx.pool(a.ids, 4, (id) => shoot(id, a, 1600));
+  const shots = await ctx.pool(a.ids, 4, async (id) => { await ctx.checkpoint(); return shoot(id, a, 1600); });
   return { shots: shots.map((r, i) => (r.ok ? r.data : { id: a.ids[i], error: r.error })) };
 });
 
@@ -432,6 +461,7 @@ H.register('audit', async (a) => {
   let i = 0;
   for (const f of frames) {
     ctx.progress(++i, frames.length, f.name);
+    await ctx.checkpoint();
     const fonts = {};
     let texts = 0, raw = 0, bound = 0, overflow = 0;
     const samples = [];
@@ -555,10 +585,19 @@ H.register('batch', async (a) => {
   if (!Array.isArray(a.ops)) ctx.fail('INVALID_INPUT', 'ops: array of {cmd,args} required');
   const results = [];
   const names = {};
+  // a stopped batch cannot return its results, so the error names what is already in the file
+  const applied = () => {
+    const ids = results.flatMap((r, i) => (r.ok && r.data && r.data.id ? [`$${i}=${r.data.id}`] : []));
+    return `${results.length} of ${a.ops.length} ops ran and stay applied${ids.length ? ` (${ids.join(' ').slice(0, 1500)})` : ''}`;
+  };
   for (const [i, op] of a.ops.entries()) {
     if (i % 10 === 0) ctx.progress(i, a.ops.length, op && op.cmd);
+    await ctx.checkpoint(applied());
     try { results.push({ ok: true, data: await ctx.call(op.cmd, resolveRefs(op.args || {}, results, names)) }); }
-    catch (e) { results.push({ ok: false, error: { code: (e && e.code) || 'INTERNAL', message: String((e && e.message) || e).slice(0, 2000) } }); }
+    catch (e) {
+      if (e && e.code === 'CANCELLED') ctx.fail('CANCELLED', `op ${i} (${op.cmd}): ${e.message}; ${applied()}`);
+      results.push({ ok: false, error: { code: (e && e.code) || 'INTERNAL', message: String((e && e.message) || e).slice(0, 2000) } });
+    }
     if (op && op.as) names[op.as] = i;
     if (!results[i].ok && a.stopOnError) break;
   }
@@ -654,9 +693,9 @@ for (const key of ['fills', 'strokes']) {
 }
 
 // pick the closest installed style of a family for a CSS weight
-let fontCache = null;
-async function fonts() {
-  if (!fontCache) fontCache = await figma.listAvailableFontsAsync();
+let fontCache = null; // the promise, so parallel lookups share one request
+function fonts() {
+  if (!fontCache) fontCache = figma.listAvailableFontsAsync().catch((e) => { fontCache = null; throw e; });
   return fontCache;
 }
 const WEIGHT = { thin: 100, hairline: 100, extralight: 200, ultralight: 200, light: 300, regular: 400, normal: 400, book: 400, medium: 500, semibold: 600, demibold: 600, bold: 700, extrabold: 800, ultrabold: 800, black: 900, heavy: 900 };
@@ -903,6 +942,7 @@ H.register('image', async (a) => {
     if (target && !('fills' in target)) ctx.fail('INVALID_INPUT', `${target.type} has no fills`);
     const parent = target ? null : item.parent ? await ctx.writable(item.parent) : item.page ? await ctx.page(item.page) : null;
     if (parent) ctx.assertWritable(parent);
+    await ctx.checkpoint('no image was placed');
     const image = await load(item);
     ctx.progress(++done, a.images.length, 'image');
     return { target, parent, image };
@@ -959,10 +999,16 @@ async function ensureCollection(name, modes) {
   for (const m of modes.slice(1)) if (!col.modes.find((x) => x.name === m)) col.addMode(m);
   return col;
 }
-async function ensureVariable(col, name, type) {
-  const vars = await figma.variables.getLocalVariablesAsync(type);
-  return vars.find((v) => v.name === name && v.variableCollectionId === col.id) || figma.variables.createVariable(name, col, type);
+// reads the file's variables once; the returned function finds or creates by name
+async function variableEnsurer(col, type) {
+  const known = new Map();
+  for (const v of await figma.variables.getLocalVariablesAsync(type)) if (v.variableCollectionId === col.id) known.set(v.name, v);
+  return (name) => {
+    if (!known.has(name)) known.set(name, figma.variables.createVariable(name, col, type));
+    return known.get(name);
+  };
 }
+const ensureVariable = async (col, name, type) => (await variableEnsurer(col, type))(name);
 ctx.ensureCollection = ensureCollection;
 ctx.ensureVariable = ensureVariable;
 
@@ -973,8 +1019,9 @@ H.register('vars.ensure', async (a) => {
   const col = await ensureCollection(a.collection, modes);
   const type = a.type || 'COLOR';
   const out = {};
+  const ensure = await variableEnsurer(col, type);
   for (const [name, val] of Object.entries(a.vars)) {
-    const v = await ensureVariable(col, name, type);
+    const v = ensure(name);
     const vals = Array.isArray(val) ? val : modes.map(() => val);
     modes.forEach((m, i) => v.setValueForMode(col.modes.find((x) => x.name === m).modeId, type === 'COLOR' ? ctx.rgb(vals[i]) : vals[i]));
     out[name] = v.id;
@@ -1017,15 +1064,17 @@ H.register('vars.mode', async (a) => {
 async function preparePreset(p) {
   const colorCol = await ensureCollection(p.colorCollection, ['Default']);
   const byHex = {};
+  const ensureColor = await variableEnsurer(colorCol, 'COLOR');
   for (const [name, hex] of Object.entries(p.colors || {})) {
-    const v = await ensureVariable(colorCol, name, 'COLOR');
+    const v = ensureColor(name);
     v.setValueForMode(colorCol.modes[0].modeId, ctx.rgb(hex));
     byHex[hex.toUpperCase()] = v;
   }
   const layoutCol = await ensureCollection(p.layoutCollection, p.modes);
   const L = {};
+  const ensureLayout = await variableEnsurer(layoutCol, 'FLOAT');
   for (const [name, vals] of Object.entries(p.layout || {})) {
-    const v = await ensureVariable(layoutCol, name, 'FLOAT');
+    const v = ensureLayout(name);
     p.modes.forEach((m, i) => v.setValueForMode(layoutCol.modes.find((x) => x.name === m).modeId, vals[i]));
     L[name] = v;
   }
@@ -1039,6 +1088,7 @@ H.register('tokens.values', async (a) => {
   return { colors: Object.keys(t.byHex).length, layout: Object.keys(t.L).length };
 });
 
+const PARTIAL = 'changes made so far stay; running it again finishes the rest';
 // tokens.apply: { preset, ids? | page?, steps?: ['modes','fonts','bind'] }
 H.register('tokens.apply', async (a) => {
   const p = a.preset;
@@ -1068,6 +1118,7 @@ H.register('tokens.apply', async (a) => {
     let i = 0;
     for (const n of nodes) {
       if (++i % 500 === 0) ctx.progress(i, nodes.length, 'fonts');
+      await ctx.checkpoint(PARTIAL);
       if (n.type !== 'TEXT' || !n.characters.length) continue;
       try {
         for (const seg of n.getStyledTextSegments(['fontName'])) {
@@ -1101,6 +1152,7 @@ H.register('tokens.apply', async (a) => {
     let i = 0;
     for (const n of nodes) {
       if (++i % 500 === 0) ctx.progress(i, nodes.length, 'bind');
+      await ctx.checkpoint(PARTIAL);
       try {
         if ('fills' in n) stats.fills += bindPaints(n, 'fills');
         if ('strokes' in n) stats.strokes += bindPaints(n, 'strokes');
@@ -1134,6 +1186,7 @@ H.register('fit.textBoxes', async (a) => {
   let resized = 0, skipped = 0, i = 0;
   for (const top of tops) {
     ctx.progress(++i, tops.length, top.name);
+    await ctx.checkpoint(PARTIAL);
     if (!('findAll' in top)) continue;
     for (const t of top.findAll((n) => n.type === 'TEXT')) {
       const p = t.parent;
@@ -1368,9 +1421,9 @@ function extractLayout(rid) {
     delete tree.layout;
     post({ stage: 'fetch images' });
     const images = {};
-    for (const u of urls) {
+    await Promise.all([...urls].map(async (u) => { // the browser limits connections per host by itself
       try { const res = await fetch(u); if (res.ok) images[u] = new Uint8Array(await res.arrayBuffer()); } catch (e) {}
-    }
+    }));
     post({ tree, images });
   };
   const go = () => (post({ stage: 'start' }), run()).catch((e) => post({ error: String(e && e.stack || e) }));
@@ -1432,7 +1485,7 @@ H.register('html', async (a, c) => {
   walk(tree);
   const resolved = {};
   const missing = new Set();
-  for (const [k, r] of need) {
+  await Promise.all([...need].map(async ([k, r]) => {
     let f = null;
     for (const fam of String(r.family).split(',').map((s) => s.trim().replace(/^["']|["']$/g, '')).filter(Boolean)) {
       f = await ctx.resolveFont(fam, r.weight, r.italic);
@@ -1442,7 +1495,7 @@ H.register('html', async (a, c) => {
     if (!f) f = (await ctx.resolveFont('Inter', r.weight, r.italic)) || { family: 'Inter', style: 'Regular' };
     await figma.loadFontAsync(f);
     resolved[k] = f;
-  }
+  }));
 
   const hashes = {};
   const imageHash = (url) => {
@@ -1464,18 +1517,36 @@ H.register('html', async (a, c) => {
     if (n.stroke && 'strokes' in node) { node.strokes = [paintColor(n.stroke.c)]; node.strokeWeight = n.stroke.w; node.strokeAlign = 'INSIDE'; }
     if (n.shadow && 'effects' in node) node.effects = [{ type: 'DROP_SHADOW', offset: { x: n.shadow.x, y: n.shadow.y }, radius: n.shadow.blur, spread: n.shadow.spread || 0, color: { r: n.shadow.c.r, g: n.shadow.c.g, b: n.shadow.c.b, a: n.shadow.c.a }, visible: true, blendMode: 'NORMAL' }];
   }
-  function place(node, n, par, inAuto) {
-    if (inAuto && n.abs) node.layoutPositioning = 'ABSOLUTE';
-    if (!inAuto || n.abs) { node.x = n.x; node.y = n.y; }
+  // Runs after every child is in place: a frame that already has auto-layout lays out all its children
+  // again on each append and each child edit, which made large pages take minutes.
+  function applyLayout(node, n, kids) {
+    const L = n.layout;
+    node.layoutMode = L.dir === 'H' ? 'HORIZONTAL' : 'VERTICAL';
+    node.primaryAxisSizingMode = 'FIXED';
+    node.counterAxisSizingMode = 'FIXED';
+    node.itemSpacing = L.gap || 0;
+    [node.paddingTop, node.paddingRight, node.paddingBottom, node.paddingLeft] = L.pad || [0, 0, 0, 0];
+    node.primaryAxisAlignItems = L.primary || 'MIN';
+    node.counterAxisAlignItems = L.counter || 'MIN';
+    if (L.wrap) { node.layoutWrap = 'WRAP'; node.counterAxisSpacing = L.crossGap || 0; }
+    kids.forEach((kid, i) => {
+      const c = n.children[i];
+      if (c.abs) { kid.layoutPositioning = 'ABSOLUTE'; kid.x = c.x; kid.y = c.y; }
+      else if (c.k === 'text' && c.text.autoResize !== 'WIDTH_AND_HEIGHT') kid.layoutSizingHorizontal = 'FIXED';
+    });
+    node.resize(Math.max(0.01, n.w), Math.max(0.01, n.h));
   }
 
-  async function build(n, par, inAuto) {
+  let first = null; // the root of what this call creates; removed when the call does not finish
+  const add = (node, par) => { first = first || node; par.appendChild(node); return node; };
+
+  async function build(n, par) {
     count++;
+    await ctx.checkpoint('nothing was left in the file');
     if (count % 300 === 0) ctx.progress(2, 3, `nodes ${count}`);
     let node;
     if (n.k === 'text') {
-      node = figma.createText();
-      par.appendChild(node);
+      node = add(figma.createText(), par);
       const t = n.text;
       node.fontName = resolved[fontKey(t.runs[0])];
       node.characters = t.chars;
@@ -1492,57 +1563,54 @@ H.register('html', async (a, c) => {
       if (t.upper) node.textCase = 'UPPER';
       if (t.autoResize === 'WIDTH_AND_HEIGHT') node.textAutoResize = 'WIDTH_AND_HEIGHT';
       else { node.textAutoResize = 'HEIGHT'; node.resize(Math.max(1, n.w), node.height); }
-      if (inAuto && !n.abs && t.autoResize !== 'WIDTH_AND_HEIGHT') node.layoutSizingHorizontal = 'FIXED';
     } else if (n.k === 'image') {
-      node = figma.createRectangle();
-      par.appendChild(node);
+      node = add(figma.createRectangle(), par);
       node.resize(Math.max(0.01, n.w), Math.max(0.01, n.h));
       const h = imageHash(n.image.url);
       node.fills = h ? [{ type: 'IMAGE', imageHash: h, scaleMode: n.image.fit || 'FILL' }] : [paintColor({ r: 0.9, g: 0.9, b: 0.9, a: 1 })];
       if (!h) warnings.push(`image not loaded: ${n.image.url}`);
       style(node, n);
     } else if (n.k === 'svg') {
-      try { node = figma.createNodeFromSvg(n.svg); par.appendChild(node); node.resize(Math.max(0.01, n.w), Math.max(0.01, n.h)); }
-      catch (e) { warnings.push(`svg failed: ${n.name}`); node = figma.createFrame(); par.appendChild(node); node.fills = []; node.resize(Math.max(0.01, n.w), Math.max(0.01, n.h)); }
+      try { node = add(figma.createNodeFromSvg(n.svg), par); node.resize(Math.max(0.01, n.w), Math.max(0.01, n.h)); }
+      catch (e) { warnings.push(`svg failed: ${n.name}`); if (node) { if (first === node) first = null; node.remove(); } node = add(figma.createFrame(), par); node.fills = []; node.resize(Math.max(0.01, n.w), Math.max(0.01, n.h)); }
     } else {
-      node = figma.createFrame();
-      par.appendChild(node);
+      node = add(figma.createFrame(), par);
       node.fills = fillsOf(n.fills);
       node.clipsContent = !!n.clip;
       style(node, n);
-      if (n.layout) {
-        const L = n.layout;
-        node.layoutMode = L.dir === 'H' ? 'HORIZONTAL' : 'VERTICAL';
-        node.primaryAxisSizingMode = 'FIXED';
-        node.counterAxisSizingMode = 'FIXED';
-        node.itemSpacing = L.gap || 0;
-        [node.paddingTop, node.paddingRight, node.paddingBottom, node.paddingLeft] = L.pad || [0, 0, 0, 0];
-        node.primaryAxisAlignItems = L.primary || 'MIN';
-        node.counterAxisAlignItems = L.counter || 'MIN';
-        if (L.wrap) { node.layoutWrap = 'WRAP'; node.counterAxisSpacing = L.crossGap || 0; }
-      }
       node.resize(Math.max(0.01, n.w), Math.max(0.01, n.h));
     }
     node.name = n.name || node.name;
-    place(node, n, par, inAuto);
-    if (n.k === 'frame') for (const ch of n.children || []) await build(ch, node, !!n.layout);
-    if (n.k === 'frame' && n.layout) node.resize(Math.max(0.01, n.w), Math.max(0.01, n.h));
+    node.x = n.x;
+    node.y = n.y;
+    if (n.k === 'frame') {
+      const kids = [];
+      for (const ch of n.children || []) kids.push(await build(ch, node));
+      if (n.layout) applyLayout(node, n, kids);
+    }
     return node;
   }
 
   ctx.progress(2, 3, 'nodes');
   let index = null;
   if (replaced) index = replaced.parent.children.indexOf(replaced);
-  const root = await build({ ...tree, x: 0, y: 0 }, parent, false);
-  root.name = a.name || (replaced ? replaced.name : tree.name);
-  if (replaced) {
-    parent.insertChild(index, root);
-    root.x = a.x != null ? a.x : replaced.x;
-    root.y = a.y != null ? a.y : replaced.y;
-    replaced.remove();
-  } else {
-    root.x = a.x || 0;
-    root.y = a.y || 0;
+  let root;
+  try {
+    root = await build({ ...tree, x: 0, y: 0 }, parent);
+    root.name = a.name || (replaced ? replaced.name : tree.name);
+    if (replaced) {
+      parent.insertChild(index, root);
+      root.x = a.x != null ? a.x : replaced.x;
+      root.y = a.y != null ? a.y : replaced.y;
+      replaced.remove();
+    } else {
+      root.x = a.x || 0;
+      root.y = a.y || 0;
+    }
+  } catch (e) {
+    // the replaced frame is removed last, so it is still there
+    if (first && !first.removed) first.remove();
+    throw e;
   }
   ctx.progress(3, 3, 'done');
   return { id: root.id, name: root.name, width: root.width, height: root.height, nodes: count, missingFonts: [...missing], warnings: warnings.slice(0, 20) };

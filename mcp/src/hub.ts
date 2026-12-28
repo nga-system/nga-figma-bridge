@@ -2,9 +2,10 @@
 // Node APIs only (runs under node via Claude Code, or under bun in standalone `serve` mode).
 // If the port is already owned by another NGA hub (another Claude session), we become a relay client.
 import http from "node:http";
+import https from "node:https";
 import { readdirSync, readFileSync, existsSync, statSync, createReadStream, watch } from "node:fs";
 import { join, normalize, extname, dirname, basename, resolve, sep } from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { WebSocketServer, type WebSocket } from "ws";
 import { HTTP_STATUS, PROTOCOL_VERSION, ERROR_CODES, isErrorCode, type ErrorCode, type FromPlugin, type ToPlugin, type WireResult } from "./protocol";
 
@@ -13,7 +14,7 @@ export type HubOptions = { port: number; handlersDir: string; root?: string; pro
 export interface Bridge {
   readonly mode: "owner" | "relay";
   readonly remote?: boolean; // hub lives on another machine: local files cannot be mounted
-  call(cmd: string, args: Record<string, unknown>, timeoutMs?: number): Promise<WireResult>;
+  call(cmd: string, args: Record<string, unknown>, timeoutMs?: number, signal?: AbortSignal): Promise<WireResult>; // signal: the caller gave up; the job is told to stop
   status(): Promise<unknown>;
   mount(dir: string): Promise<string>; // returns url prefix under /files/
   reload(): Promise<void>;
@@ -33,7 +34,29 @@ function isRequestAllowed(surface: HubSurface, origin: string | undefined, host:
   return origin === undefined || (surface === "plugin" && origin === "null");
 }
 
-type Job = { id: string; cmd: string; startedAt: number; progress?: { done: number; total: number; label?: string }; resolve: (r: WireResult) => void; timer: NodeJS.Timeout };
+// A job stays listed until the plugin answers, also after its caller stopped waiting (abandoned),
+// because until then it still holds the plugin's one-at-a-time queue.
+type Job = { id: string; cmd: string; key: string; startedAt: number; abandoned: boolean; progress?: { done: number; total: number; label?: string }; done: Promise<WireResult>; finish: (r: WireResult) => void };
+type LateResult = { id: string; cmd: string; key: string; at: number; result: WireResult };
+
+const STOP_GRACE_MS = 2000; // time for a stopped job to say what it left behind
+const LATE_REUSE_MS = 60_000; // an identical retry within this time gets the late result instead of a second run
+const LATE_KEEP = 10;
+const RELAY_MARGIN_MS = 15_000;
+// repeating a read is harmless and must return fresh data
+const READS: readonly string[] = ["ping", "pages", "nodes", "find", "spec", "selection", "screenshot", "screenshots", "audit", "vars.list"];
+
+// undefined when ms pass or the signal aborts first
+function waitFor<T>(p: Promise<T>, ms: number, signal?: AbortSignal): Promise<T | undefined> {
+  return new Promise((res) => {
+    const end = (v?: T) => { clearTimeout(timer); signal?.removeEventListener("abort", stop); res(v); };
+    const stop = () => end();
+    const timer = setTimeout(stop, ms);
+    if (signal?.aborted) return end();
+    signal?.addEventListener("abort", stop);
+    void p.then(end);
+  });
+}
 
 class OwnerHub implements Bridge {
   readonly mode = "owner" as const;
@@ -42,7 +65,9 @@ class OwnerHub implements Bridge {
   private handlersState: { names: string[]; error?: string; at?: string } = { names: [] };
   private jobs = new Map<string, Job>();
   private mounts = new Map<string, string>();
+  private late: LateResult[] = [];
   private seq = 0;
+  private readonly boot = randomUUID().slice(0, 4); // a reply to a previous hub's job must not match one of ours
   constructor(private o: HubOptions, private server: http.Server) {}
 
   attach() {
@@ -78,9 +103,10 @@ class OwnerHub implements Bridge {
       } else if (m.type === "result") {
         const j = this.jobs.get(m.id);
         if (!j) return;
-        clearTimeout(j.timer); this.jobs.delete(m.id);
-        const r = m.result;
-        j.resolve(r.ok || isErrorCode(r.error?.code) ? r : fail("INTERNAL", JSON.stringify(r).slice(0, 500)));
+        this.jobs.delete(m.id);
+        const r = m.result.ok || isErrorCode(m.result.error?.code) ? m.result : fail("INTERNAL", JSON.stringify(m.result).slice(0, 500));
+        if (j.abandoned) this.keepLate(j, r);
+        j.finish(r);
       } else if (m.type === "progress") {
         const j = this.jobs.get(m.id);
         if (j) j.progress = { done: m.done, total: m.total, label: m.label };
@@ -91,26 +117,59 @@ class OwnerHub implements Bridge {
     ws.on("close", () => {
       if (this.plugin !== ws) return;
       this.plugin = null; this.info = null;
-      for (const j of this.jobs.values()) { clearTimeout(j.timer); j.resolve(fail("PLUGIN_OFFLINE", `plugin disconnected during ${j.cmd}`)); }
+      for (const j of this.jobs.values()) j.finish(fail("PLUGIN_OFFLINE", `plugin disconnected during ${j.cmd}; it may have changed the file before it stopped, so check before retrying`));
       this.jobs.clear();
     });
   }
 
-  call(cmd: string, args: Record<string, unknown>, timeoutMs = 120_000): Promise<WireResult> {
-    if (!cmd) return Promise.resolve(fail("INVALID_INPUT", "cmd required"));
-    if (!this.plugin) return Promise.resolve(fail("PLUGIN_OFFLINE", "NGA Figma Bridge plugin is not connected — open it in Figma (Plugins → NGA Figma Bridge) and press 연결"));
-    const id = `j${++this.seq}`;
-    return new Promise((resolveP) => {
-      const timer = setTimeout(() => { this.jobs.delete(id); resolveP(fail("TIMEOUT", `no reply in ${timeoutMs}ms; job ${id} may still be running in Figma`)); }, timeoutMs);
-      this.jobs.set(id, { id, cmd, startedAt: Date.now(), resolve: resolveP, timer });
-      this.send({ type: "rpc", id, cmd, args });
-    });
+  private keepLate({ id, cmd, key }: Job, result: WireResult) {
+    if (key) this.late = [...this.late, { id, cmd, key, at: Date.now(), result }].slice(-LATE_KEEP);
+  }
+  private takeLate(key: string): WireResult | undefined {
+    const hit = this.late.find((l) => l.key === key && l.result.ok && Date.now() - l.at < LATE_REUSE_MS);
+    if (hit) this.late = this.late.filter((l) => l !== hit); // once: a third identical call is meant to run
+    return hit?.result;
+  }
+
+  async call(cmd: string, args: Record<string, unknown>, timeoutMs = 120_000, signal?: AbortSignal): Promise<WireResult> {
+    if (!cmd) return fail("INVALID_INPUT", "cmd required");
+    const deadline = Date.now() + timeoutMs;
+    const key = READS.includes(cmd) ? "" : JSON.stringify([cmd, args]);
+    if (key) {
+      // a retry of a call that timed out: let the first run end, and take its result if it succeeded after all
+      const earlier = [...this.jobs.values()].find((j) => j.abandoned && j.key === key);
+      if (earlier && !(await waitFor(earlier.done, timeoutMs, signal))) return fail("TIMEOUT", `the same call sent earlier (job ${earlier.id}) is still running in Figma, so it was not sent again`);
+      const late = this.takeLate(key);
+      if (late) return late;
+    }
+    if (!this.plugin) return fail("PLUGIN_OFFLINE", "NGA Figma Bridge plugin is not connected — open it in Figma (Plugins → NGA Figma Bridge) and press 연결");
+    const id = `j${this.boot}-${++this.seq}`;
+    let finish: Job["finish"] = () => {};
+    const done = new Promise<WireResult>((r) => { finish = r; });
+    const job: Job = { id, cmd, key, startedAt: Date.now(), abandoned: false, done, finish };
+    this.jobs.set(id, job);
+    this.send({ type: "rpc", id, cmd, args });
+    const reply = await waitFor(done, Math.max(0, deadline - Date.now()), signal);
+    if (reply) return reply;
+
+    this.send({ type: "cancel", id });
+    const last = await waitFor(done, STOP_GRACE_MS);
+    if (last && (last.ok || last.error.code !== "CANCELLED")) { // it ended by itself just now
+      if (signal?.aborted) this.keepLate(job, last);
+      return last;
+    }
+    const why = signal?.aborted ? "the caller gave up" : `no reply in ${timeoutMs}ms`;
+    if (last && !last.ok) return fail("TIMEOUT", `${why}; job ${id} stopped: ${last.error.message}`);
+    if (this.jobs.has(id)) job.abandoned = true;
+    return fail("TIMEOUT", `${why}; job ${id} was told to stop but is still running in Figma. figma_status lists it under jobs, then under late when it ends. Sending the same call again waits for it instead of running twice`);
   }
   async status() {
     return {
       server: { name: HUB_NAME, mode: this.mode, port: this.o.port, root: this.o.root ?? null, protectedPages: this.o.protectedPages, protocol: PROTOCOL_VERSION, mounts: this.mounts.size },
       connected: !!this.plugin, plugin: this.info, handlers: this.handlersState,
-      jobs: [...this.jobs.values()].map((j) => ({ id: j.id, cmd: j.cmd, seconds: Math.round((Date.now() - j.startedAt) / 1000), progress: j.progress })),
+      jobs: [...this.jobs.values()].map((j) => ({ id: j.id, cmd: j.cmd, state: j.abandoned ? "stopping" : "active", seconds: Math.round((Date.now() - j.startedAt) / 1000), progress: j.progress })),
+      // jobs that ended after their caller had stopped waiting
+      late: this.late.map((l) => ({ id: l.id, cmd: l.cmd, at: new Date(l.at).toISOString(), ok: l.result.ok, ...(l.result.ok ? { result: JSON.stringify(l.result.data ?? null).slice(0, 300) } : { error: l.result.error }) })),
     };
   }
   async mount(dir: string) {
@@ -130,7 +189,9 @@ class OwnerHub implements Bridge {
     if (url.pathname === "/rpc" && req.method === "POST") {
       let b: any; try { b = JSON.parse(await this.body(req)); } catch { return this.json(res, fail("INVALID_INPUT", "body must be JSON"), 400); }
       if (b?.v != null && b.v !== PROTOCOL_VERSION) return this.json(res, fail("INVALID_INPUT", `protocol v${b.v} unsupported`), 400);
-      const r = await this.call(String(b?.cmd ?? ""), b?.args ?? {}, b?.timeoutMs);
+      const gone = new AbortController();
+      res.on("close", () => { if (!res.writableEnded) gone.abort(); });
+      const r = await this.call(String(b?.cmd ?? ""), b?.args ?? {}, b?.timeoutMs, gone.signal);
       return this.json(res, r, r.ok ? 200 : HTTP_STATUS[r.error.code]);
     }
     if (url.pathname === "/status") return this.json(res, await this.status());
@@ -164,9 +225,23 @@ class RelayHub implements Bridge {
     const r = await fetch(`${this.base}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     return r.json() as Promise<any>;
   }
-  async call(cmd: string, args: Record<string, unknown>, timeoutMs = 120_000): Promise<WireResult> {
-    try { return await this.post("/rpc", { v: PROTOCOL_VERSION, cmd, args, timeoutMs }); }
-    catch (e) { return fail("PLUGIN_OFFLINE", `hub ${this.base} unreachable (${String(e)})`); }
+  // Not fetch: Node's fetch gives up when no response header arrives within 300s, and html may take 600s.
+  call(cmd: string, args: Record<string, unknown>, timeoutMs = 120_000, signal?: AbortSignal): Promise<WireResult> {
+    return new Promise((res) => {
+      const limit = AbortSignal.timeout(timeoutMs + RELAY_MARGIN_MS); // the hub answers by itself before this
+      const req = (this.base.startsWith("https:") ? https : http).request(`${this.base}/rpc`, { method: "POST", headers: { "content-type": "application/json" }, signal: signal ? AbortSignal.any([signal, limit]) : limit }, (r) => {
+        const chunks: Buffer[] = [];
+        r.on("data", (c: Buffer) => chunks.push(c));
+        r.on("error", lost);
+        r.on("end", () => { try { res(JSON.parse(Buffer.concat(chunks).toString("utf8"))); } catch (e) { lost(e as Error); } });
+      });
+      const lost = (e: NodeJS.ErrnoException) => res(
+        e.code === "ECONNREFUSED" ? fail("PLUGIN_OFFLINE", `hub ${this.base} unreachable (${String(e)})`)
+        : limit.aborted || signal?.aborted ? fail("TIMEOUT", `stopped waiting for hub ${this.base}; the job was told to stop`)
+        : fail("PLUGIN_OFFLINE", `connection to hub ${this.base} lost during ${cmd} (${String(e)}); it may have changed the file, so check before retrying`));
+      req.on("error", lost);
+      req.end(JSON.stringify({ v: PROTOCOL_VERSION, cmd, args, timeoutMs }));
+    });
   }
   async status() {
     try { const r = await fetch(`${this.base}/status`, { signal: AbortSignal.timeout(5000) }); const s: any = await r.json(); return { ...s, via: this.remote ? `remote ${this.base}` : "relay" }; }

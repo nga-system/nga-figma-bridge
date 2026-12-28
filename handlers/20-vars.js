@@ -24,10 +24,16 @@ async function ensureCollection(name, modes) {
   for (const m of modes.slice(1)) if (!col.modes.find((x) => x.name === m)) col.addMode(m);
   return col;
 }
-async function ensureVariable(col, name, type) {
-  const vars = await figma.variables.getLocalVariablesAsync(type);
-  return vars.find((v) => v.name === name && v.variableCollectionId === col.id) || figma.variables.createVariable(name, col, type);
+// reads the file's variables once; the returned function finds or creates by name
+async function variableEnsurer(col, type) {
+  const known = new Map();
+  for (const v of await figma.variables.getLocalVariablesAsync(type)) if (v.variableCollectionId === col.id) known.set(v.name, v);
+  return (name) => {
+    if (!known.has(name)) known.set(name, figma.variables.createVariable(name, col, type));
+    return known.get(name);
+  };
 }
+const ensureVariable = async (col, name, type) => (await variableEnsurer(col, type))(name);
 ctx.ensureCollection = ensureCollection;
 ctx.ensureVariable = ensureVariable;
 
@@ -38,8 +44,9 @@ H.register('vars.ensure', async (a) => {
   const col = await ensureCollection(a.collection, modes);
   const type = a.type || 'COLOR';
   const out = {};
+  const ensure = await variableEnsurer(col, type);
   for (const [name, val] of Object.entries(a.vars)) {
-    const v = await ensureVariable(col, name, type);
+    const v = ensure(name);
     const vals = Array.isArray(val) ? val : modes.map(() => val);
     modes.forEach((m, i) => v.setValueForMode(col.modes.find((x) => x.name === m).modeId, type === 'COLOR' ? ctx.rgb(vals[i]) : vals[i]));
     out[name] = v.id;
@@ -82,15 +89,17 @@ H.register('vars.mode', async (a) => {
 async function preparePreset(p) {
   const colorCol = await ensureCollection(p.colorCollection, ['Default']);
   const byHex = {};
+  const ensureColor = await variableEnsurer(colorCol, 'COLOR');
   for (const [name, hex] of Object.entries(p.colors || {})) {
-    const v = await ensureVariable(colorCol, name, 'COLOR');
+    const v = ensureColor(name);
     v.setValueForMode(colorCol.modes[0].modeId, ctx.rgb(hex));
     byHex[hex.toUpperCase()] = v;
   }
   const layoutCol = await ensureCollection(p.layoutCollection, p.modes);
   const L = {};
+  const ensureLayout = await variableEnsurer(layoutCol, 'FLOAT');
   for (const [name, vals] of Object.entries(p.layout || {})) {
-    const v = await ensureVariable(layoutCol, name, 'FLOAT');
+    const v = ensureLayout(name);
     p.modes.forEach((m, i) => v.setValueForMode(layoutCol.modes.find((x) => x.name === m).modeId, vals[i]));
     L[name] = v;
   }
@@ -104,6 +113,7 @@ H.register('tokens.values', async (a) => {
   return { colors: Object.keys(t.byHex).length, layout: Object.keys(t.L).length };
 });
 
+const PARTIAL = 'changes made so far stay; running it again finishes the rest';
 // tokens.apply: { preset, ids? | page?, steps?: ['modes','fonts','bind'] }
 H.register('tokens.apply', async (a) => {
   const p = a.preset;
@@ -133,6 +143,7 @@ H.register('tokens.apply', async (a) => {
     let i = 0;
     for (const n of nodes) {
       if (++i % 500 === 0) ctx.progress(i, nodes.length, 'fonts');
+      await ctx.checkpoint(PARTIAL);
       if (n.type !== 'TEXT' || !n.characters.length) continue;
       try {
         for (const seg of n.getStyledTextSegments(['fontName'])) {
@@ -166,6 +177,7 @@ H.register('tokens.apply', async (a) => {
     let i = 0;
     for (const n of nodes) {
       if (++i % 500 === 0) ctx.progress(i, nodes.length, 'bind');
+      await ctx.checkpoint(PARTIAL);
       try {
         if ('fills' in n) stats.fills += bindPaints(n, 'fills');
         if ('strokes' in n) stats.strokes += bindPaints(n, 'strokes');
@@ -199,6 +211,7 @@ H.register('fit.textBoxes', async (a) => {
   let resized = 0, skipped = 0, i = 0;
   for (const top of tops) {
     ctx.progress(++i, tops.length, top.name);
+    await ctx.checkpoint(PARTIAL);
     if (!('findAll' in top)) continue;
     for (const t of top.findAll((n) => n.type === 'TEXT')) {
       const p = t.parent;

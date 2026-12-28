@@ -92,6 +92,7 @@ function connect() {
   ws.onopen = () => { opened = true; backoff = 500; remember(true); setState('connected'); setJob(hello ? ver() : '대기 중', null); toMain({ type: 'uiReady' }); };
   ws.onclose = (ev) => {
     ws = null;
+    if (opened) toMain({ type: 'cancel' }); // the hub already reported these jobs as lost; a retry must not run beside them
     if (!wanted) return setState('idle');
     // 4000 = the hub accepted a newer plugin connection (another Figma tab/window). Reconnecting here
     // would kick that one off, and the two would steal the socket from each other forever. Stand down.

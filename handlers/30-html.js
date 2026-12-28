@@ -47,7 +47,7 @@ H.register('html', async (a, c) => {
   walk(tree);
   const resolved = {};
   const missing = new Set();
-  for (const [k, r] of need) {
+  await Promise.all([...need].map(async ([k, r]) => {
     let f = null;
     for (const fam of String(r.family).split(',').map((s) => s.trim().replace(/^["']|["']$/g, '')).filter(Boolean)) {
       f = await ctx.resolveFont(fam, r.weight, r.italic);
@@ -57,7 +57,7 @@ H.register('html', async (a, c) => {
     if (!f) f = (await ctx.resolveFont('Inter', r.weight, r.italic)) || { family: 'Inter', style: 'Regular' };
     await figma.loadFontAsync(f);
     resolved[k] = f;
-  }
+  }));
 
   const hashes = {};
   const imageHash = (url) => {
@@ -79,18 +79,36 @@ H.register('html', async (a, c) => {
     if (n.stroke && 'strokes' in node) { node.strokes = [paintColor(n.stroke.c)]; node.strokeWeight = n.stroke.w; node.strokeAlign = 'INSIDE'; }
     if (n.shadow && 'effects' in node) node.effects = [{ type: 'DROP_SHADOW', offset: { x: n.shadow.x, y: n.shadow.y }, radius: n.shadow.blur, spread: n.shadow.spread || 0, color: { r: n.shadow.c.r, g: n.shadow.c.g, b: n.shadow.c.b, a: n.shadow.c.a }, visible: true, blendMode: 'NORMAL' }];
   }
-  function place(node, n, par, inAuto) {
-    if (inAuto && n.abs) node.layoutPositioning = 'ABSOLUTE';
-    if (!inAuto || n.abs) { node.x = n.x; node.y = n.y; }
+  // Runs after every child is in place: a frame that already has auto-layout lays out all its children
+  // again on each append and each child edit, which made large pages take minutes.
+  function applyLayout(node, n, kids) {
+    const L = n.layout;
+    node.layoutMode = L.dir === 'H' ? 'HORIZONTAL' : 'VERTICAL';
+    node.primaryAxisSizingMode = 'FIXED';
+    node.counterAxisSizingMode = 'FIXED';
+    node.itemSpacing = L.gap || 0;
+    [node.paddingTop, node.paddingRight, node.paddingBottom, node.paddingLeft] = L.pad || [0, 0, 0, 0];
+    node.primaryAxisAlignItems = L.primary || 'MIN';
+    node.counterAxisAlignItems = L.counter || 'MIN';
+    if (L.wrap) { node.layoutWrap = 'WRAP'; node.counterAxisSpacing = L.crossGap || 0; }
+    kids.forEach((kid, i) => {
+      const c = n.children[i];
+      if (c.abs) { kid.layoutPositioning = 'ABSOLUTE'; kid.x = c.x; kid.y = c.y; }
+      else if (c.k === 'text' && c.text.autoResize !== 'WIDTH_AND_HEIGHT') kid.layoutSizingHorizontal = 'FIXED';
+    });
+    node.resize(Math.max(0.01, n.w), Math.max(0.01, n.h));
   }
 
-  async function build(n, par, inAuto) {
+  let first = null; // the root of what this call creates; removed when the call does not finish
+  const add = (node, par) => { first = first || node; par.appendChild(node); return node; };
+
+  async function build(n, par) {
     count++;
+    await ctx.checkpoint('nothing was left in the file');
     if (count % 300 === 0) ctx.progress(2, 3, `nodes ${count}`);
     let node;
     if (n.k === 'text') {
-      node = figma.createText();
-      par.appendChild(node);
+      node = add(figma.createText(), par);
       const t = n.text;
       node.fontName = resolved[fontKey(t.runs[0])];
       node.characters = t.chars;
@@ -107,57 +125,54 @@ H.register('html', async (a, c) => {
       if (t.upper) node.textCase = 'UPPER';
       if (t.autoResize === 'WIDTH_AND_HEIGHT') node.textAutoResize = 'WIDTH_AND_HEIGHT';
       else { node.textAutoResize = 'HEIGHT'; node.resize(Math.max(1, n.w), node.height); }
-      if (inAuto && !n.abs && t.autoResize !== 'WIDTH_AND_HEIGHT') node.layoutSizingHorizontal = 'FIXED';
     } else if (n.k === 'image') {
-      node = figma.createRectangle();
-      par.appendChild(node);
+      node = add(figma.createRectangle(), par);
       node.resize(Math.max(0.01, n.w), Math.max(0.01, n.h));
       const h = imageHash(n.image.url);
       node.fills = h ? [{ type: 'IMAGE', imageHash: h, scaleMode: n.image.fit || 'FILL' }] : [paintColor({ r: 0.9, g: 0.9, b: 0.9, a: 1 })];
       if (!h) warnings.push(`image not loaded: ${n.image.url}`);
       style(node, n);
     } else if (n.k === 'svg') {
-      try { node = figma.createNodeFromSvg(n.svg); par.appendChild(node); node.resize(Math.max(0.01, n.w), Math.max(0.01, n.h)); }
-      catch (e) { warnings.push(`svg failed: ${n.name}`); node = figma.createFrame(); par.appendChild(node); node.fills = []; node.resize(Math.max(0.01, n.w), Math.max(0.01, n.h)); }
+      try { node = add(figma.createNodeFromSvg(n.svg), par); node.resize(Math.max(0.01, n.w), Math.max(0.01, n.h)); }
+      catch (e) { warnings.push(`svg failed: ${n.name}`); if (node) { if (first === node) first = null; node.remove(); } node = add(figma.createFrame(), par); node.fills = []; node.resize(Math.max(0.01, n.w), Math.max(0.01, n.h)); }
     } else {
-      node = figma.createFrame();
-      par.appendChild(node);
+      node = add(figma.createFrame(), par);
       node.fills = fillsOf(n.fills);
       node.clipsContent = !!n.clip;
       style(node, n);
-      if (n.layout) {
-        const L = n.layout;
-        node.layoutMode = L.dir === 'H' ? 'HORIZONTAL' : 'VERTICAL';
-        node.primaryAxisSizingMode = 'FIXED';
-        node.counterAxisSizingMode = 'FIXED';
-        node.itemSpacing = L.gap || 0;
-        [node.paddingTop, node.paddingRight, node.paddingBottom, node.paddingLeft] = L.pad || [0, 0, 0, 0];
-        node.primaryAxisAlignItems = L.primary || 'MIN';
-        node.counterAxisAlignItems = L.counter || 'MIN';
-        if (L.wrap) { node.layoutWrap = 'WRAP'; node.counterAxisSpacing = L.crossGap || 0; }
-      }
       node.resize(Math.max(0.01, n.w), Math.max(0.01, n.h));
     }
     node.name = n.name || node.name;
-    place(node, n, par, inAuto);
-    if (n.k === 'frame') for (const ch of n.children || []) await build(ch, node, !!n.layout);
-    if (n.k === 'frame' && n.layout) node.resize(Math.max(0.01, n.w), Math.max(0.01, n.h));
+    node.x = n.x;
+    node.y = n.y;
+    if (n.k === 'frame') {
+      const kids = [];
+      for (const ch of n.children || []) kids.push(await build(ch, node));
+      if (n.layout) applyLayout(node, n, kids);
+    }
     return node;
   }
 
   ctx.progress(2, 3, 'nodes');
   let index = null;
   if (replaced) index = replaced.parent.children.indexOf(replaced);
-  const root = await build({ ...tree, x: 0, y: 0 }, parent, false);
-  root.name = a.name || (replaced ? replaced.name : tree.name);
-  if (replaced) {
-    parent.insertChild(index, root);
-    root.x = a.x != null ? a.x : replaced.x;
-    root.y = a.y != null ? a.y : replaced.y;
-    replaced.remove();
-  } else {
-    root.x = a.x || 0;
-    root.y = a.y || 0;
+  let root;
+  try {
+    root = await build({ ...tree, x: 0, y: 0 }, parent);
+    root.name = a.name || (replaced ? replaced.name : tree.name);
+    if (replaced) {
+      parent.insertChild(index, root);
+      root.x = a.x != null ? a.x : replaced.x;
+      root.y = a.y != null ? a.y : replaced.y;
+      replaced.remove();
+    } else {
+      root.x = a.x || 0;
+      root.y = a.y || 0;
+    }
+  } catch (e) {
+    // the replaced frame is removed last, so it is still there
+    if (first && !first.removed) first.remove();
+    throw e;
   }
   ctx.progress(3, 3, 'done');
   return { id: root.id, name: root.name, width: root.width, height: root.height, nodes: count, missingFonts: [...missing], warnings: warnings.slice(0, 20) };
