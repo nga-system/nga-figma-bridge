@@ -2,6 +2,8 @@
 // Runs inside the plugin (H, ctx, figma in scope). Hot-reloadable.
 
 // run fn over items, at most `size` at a time; every item settles to { ok, data } | { ok, error }
+if (!ctx.checkpoint) ctx.checkpoint = async () => {}; // plugin core older than 0.3.1 cannot cancel
+
 ctx.pool = async (items, size, fn) => {
   const out = new Array(items.length);
   let next = 0;
@@ -9,7 +11,10 @@ ctx.pool = async (items, size, fn) => {
     while (next < items.length) {
       const i = next++;
       try { out[i] = { ok: true, data: await fn(items[i], i) }; }
-      catch (e) { out[i] = { ok: false, error: { code: (e && e.code) || 'INTERNAL', message: String((e && e.message) || e).slice(0, 500) } }; }
+      catch (e) {
+        if (e && e.code === 'CANCELLED') { next = items.length; throw e; }
+        out[i] = { ok: false, error: { code: (e && e.code) || 'INTERNAL', message: String((e && e.message) || e).slice(0, 500) } };
+      }
     }
   };
   await Promise.all(Array.from({ length: Math.min(size, items.length) }, worker));
@@ -238,7 +243,7 @@ H.register('screenshot', (a) => shoot(a.id, a, 4096));
 // several nodes in one call (longest side 1600 by default); one bad id does not lose the others
 H.register('screenshots', async (a) => {
   if (!Array.isArray(a.ids) || !a.ids.length) ctx.fail('INVALID_INPUT', 'ids: array required');
-  const shots = await ctx.pool(a.ids, 4, (id) => shoot(id, a, 1600));
+  const shots = await ctx.pool(a.ids, 4, async (id) => { await ctx.checkpoint(); return shoot(id, a, 1600); });
   return { shots: shots.map((r, i) => (r.ok ? r.data : { id: a.ids[i], error: r.error })) };
 });
 
@@ -251,6 +256,7 @@ H.register('audit', async (a) => {
   let i = 0;
   for (const f of frames) {
     ctx.progress(++i, frames.length, f.name);
+    await ctx.checkpoint();
     const fonts = {};
     let texts = 0, raw = 0, bound = 0, overflow = 0;
     const samples = [];

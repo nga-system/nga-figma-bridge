@@ -26,6 +26,7 @@ H.register('image', async (a) => {
     if (target && !('fills' in target)) ctx.fail('INVALID_INPUT', `${target.type} has no fills`);
     const parent = target ? null : item.parent ? await ctx.writable(item.parent) : item.page ? await ctx.page(item.page) : null;
     if (parent) ctx.assertWritable(parent);
+    await ctx.checkpoint('no image was placed');
     const image = await load(item);
     ctx.progress(++done, a.images.length, 'image');
     return { target, parent, image };

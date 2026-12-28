@@ -31,7 +31,7 @@ beforeEach(() => {
     call: (cmd: string, args: any) => map[cmd] ? map[cmd](args, ctx) : fail("UNKNOWN_COMMAND", cmd),
   };
   const H = { register: (n: string, f: Fn) => { map[n] = f; } };
-  for (const f of ["00-read", "06-batch", "11-props", "12-image"]) new Function("H", "ctx", "figma", readFileSync(join(ROOT, "handlers", `${f}.js`), "utf8"))(H, ctx, figma);
+  for (const f of ["00-read", "06-batch", "11-props", "12-image", "30-html"]) new Function("H", "ctx", "figma", readFileSync(join(ROOT, "handlers", `${f}.js`), "utf8"))(H, ctx, figma);
 });
 
 test("batch passes earlier results by index and by name", async () => {
@@ -88,4 +88,39 @@ test("set rejects unknown properties before touching any node", async () => {
   const n = node("n", { opacity: 1 });
   await expect(map.set({ id: "n", props: { opacity: 0.5, characters: "x" } }, ctx)).rejects.toThrow("not settable: characters");
   expect(n.opacity).toBe(1);
+});
+
+// a tree as ui.html returns it: auto-layout frame > two images, the second one fails when "bad"
+const htmlSetup = (bad: boolean) => {
+  const appended: string[] = [];
+  const kid = (name: string, url: string) => ({ k: "image", name, x: 0, y: 0, w: 10, h: 10, image: { url } });
+  const tree = { k: "frame", name: "page", x: 0, y: 0, w: 100, h: 100, layout: { dir: "H" }, children: [kid("a", "a"), kid("b", bad ? "huge" : "b")] };
+  const page = node("page", { insertChild(i: number, c: any) { this.children = this.children.filter((x: any) => x !== c); this.children.splice(i, 0, c); }, remove: undefined });
+  const live = (n: any) => Object.assign(n, { parent: page, remove() { page.children = page.children.filter((c: any) => c !== n); n.removed = true; } });
+  figma.createFrame = () => live(node("new", { layoutMode: "NONE", appendChild(c: any) { appended.push(this.layoutMode); this.children.push(c); } }));
+  const old = live(node("old", { x: 7 }));
+  page.children.push(old);
+  ctx.ui = async () => ({ tree, images: { a: "a", b: "b", huge: "huge" } });
+  ctx.checkpoint = async () => {};
+  return { page, appended };
+};
+
+test("html that fails half way leaves nothing and keeps the frame it was replacing", async () => {
+  const { page } = htmlSetup(true);
+  await expect(map.html({ html: "x", replaceId: "old" }, ctx)).rejects.toThrow("too large");
+  expect(page.children.map((c: any) => c.id)).toEqual(["old"]);
+});
+
+test("html replaces the frame in place and turns auto-layout on after the children are in", async () => {
+  const { page, appended } = htmlSetup(false);
+  const r = await map.html({ html: "x", replaceId: "old" }, ctx);
+  expect(page.children.map((c: any) => [c.id, c.x])).toEqual([["new", 7]]);
+  expect(appended).toEqual(["NONE", "NONE"]);
+  expect([nodes.new.layoutMode, r.nodes]).toEqual(["HORIZONTAL", 3]);
+});
+
+test("a stopped batch names what stays applied", async () => {
+  map.make = async () => ({ id: "9:1" });
+  map.stop = async () => ctx.fail("CANCELLED", "stopped on request");
+  await expect(map.batch({ ops: [{ cmd: "make" }, { cmd: "stop" }, { cmd: "make" }] }, ctx)).rejects.toThrow("op 1 (stop): stopped on request; 1 of 3 ops ran and stay applied ($0=9:1)");
 });

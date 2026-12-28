@@ -216,9 +216,9 @@ function extractLayout(rid) {
     delete tree.layout;
     post({ stage: 'fetch images' });
     const images = {};
-    for (const u of urls) {
+    await Promise.all([...urls].map(async (u) => { // the browser limits connections per host by itself
       try { const res = await fetch(u); if (res.ok) images[u] = new Uint8Array(await res.arrayBuffer()); } catch (e) {}
-    }
+    }));
     post({ tree, images });
   };
   const go = () => (post({ stage: 'start' }), run()).catch((e) => post({ error: String(e && e.stack || e) }));

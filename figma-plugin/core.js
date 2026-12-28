@@ -2,9 +2,9 @@
 // Owns: RPC dispatch (one job at a time), write guard for protected pages, UI round-trips,
 // and hot-reload of command handlers (handlers/*.js are bundled into code.js and, when the
 // sandbox allows `new Function`, replaced live by the server without reopening the plugin).
-const VERSION = '0.3.0';
+const VERSION = '0.3.1';
 const PROTOCOL = 1;
-const ERROR_CODES = ['INVALID_INPUT', 'UNKNOWN_COMMAND', 'NOT_FOUND', 'PAGE_PROTECTED', 'PLUGIN_OFFLINE', 'TIMEOUT', 'EXEC_UNSUPPORTED', 'FONT_MISSING', 'UI_FAILED', 'INTERNAL'];
+const ERROR_CODES = ['INVALID_INPUT', 'UNKNOWN_COMMAND', 'NOT_FOUND', 'PAGE_PROTECTED', 'PLUGIN_OFFLINE', 'TIMEOUT', 'CANCELLED', 'EXEC_UNSUPPORTED', 'FONT_MISSING', 'UI_FAILED', 'INTERNAL'];
 
 figma.showUI(__html__, { visible: true, width: 260, height: 132, title: 'NGA Figma Bridge' });
 
@@ -27,8 +27,15 @@ const ctx = {
   VERSION, BridgeError, fail,
   protectedPages: [], // set by the hub (NGA_PROTECTED)
   job: null,
+  cancelled: false, // the hub asked the running job to stop
   progress(done, total, label) {
     if (ctx.job) figma.ui.postMessage({ type: 'progress', id: ctx.job, done, total, label });
+  },
+  // Long loops await this. At most every 200ms it lets Figma deliver messages (a cancel cannot arrive
+  // otherwise) and redraw, then stops the job when asked to. note tells the caller what the stop leaves behind.
+  async checkpoint(note) {
+    if (Date.now() - lastYield >= 200) { await new Promise((r) => setTimeout(r, 0)); lastYield = Date.now(); }
+    if (ctx.cancelled) fail('CANCELLED', `stopped on request${note ? `; ${note}` : ''}`);
   },
   rgb(hex) {
     const h = hex.replace('#', '');
@@ -87,6 +94,7 @@ const ctx = {
   },
   call(cmd, args) { return dispatch(cmd, args || {}); },
 };
+let lastYield = 0;
 let uiSeq = 0;
 const uiPending = new Map();
 
@@ -141,6 +149,8 @@ async function pump() {
   while (queue.length) {
     const m = queue.shift();
     ctx.job = m.id;
+    ctx.cancelled = false;
+    lastYield = Date.now();
     let result;
     try { result = { ok: true, data: await dispatch(m.cmd, m.args || {}) }; }
     catch (e) { result = { ok: false, error: toWireError(e) }; }
@@ -150,9 +160,23 @@ async function pump() {
   running = false;
 }
 
+// id: one job · no id: every job (the hub connection is gone, so nobody is waiting for the results)
+function cancel(id) {
+  for (const m of queue.filter((x) => !id || x.id === id)) {
+    queue.splice(queue.indexOf(m), 1);
+    figma.ui.postMessage({ type: 'result', id: m.id, result: { ok: false, error: { code: 'CANCELLED', message: 'never started; nothing was changed' } } });
+  }
+  if (!ctx.job || (id && id !== ctx.job)) return;
+  ctx.cancelled = true;
+  // a page layout or fetch in the UI may never answer; only the running job can be waiting for one
+  for (const p of uiPending.values()) p.reject(new BridgeError('CANCELLED', 'stopped on request while loading'));
+  uiPending.clear();
+}
+
 figma.ui.onmessage = (m) => {
   if (!m || !m.type) return;
   if (m.type === 'rpc') { queue.push(m); pump(); return; }
+  if (m.type === 'cancel') { cancel(m.id); return; }
   if (m.type === 'config') { if (Array.isArray(m.protectedPages)) ctx.protectedPages = m.protectedPages; return; }
   if (m.type === 'handlers') {
     if (!evalSupported) { figma.ui.postMessage({ type: 'handlersLoaded', names: H.names(), error: 'eval unsupported; using bundled handlers' }); return; }

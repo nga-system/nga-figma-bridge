@@ -26,7 +26,7 @@ Claude Code starts the hub automatically. Nothing else to run when Figma is on t
 
 | Tool | Use for |
 |---|---|
-| `figma_status` | connection, plugin version, running jobs and progress |
+| `figma_status` | connection, plugin version, running jobs and progress, `late` results of timed-out jobs |
 | `figma_pages` · `figma_find` · `figma_spec` | locate nodes; `find` takes `parent` to search one subtree; `spec` reads several nodes with `ids` and returns geometry, paints, strokes, effects, text runs, auto-layout, sizing, constraints, style/variable names, component props |
 | `figma_screenshot` | see a node (returns the image; `out` also saves it). Several nodes: one call with `ids` (and `outDir`) |
 | `figma_batch` | many edits in one call; `$0.id` / `$name.id` reuse an earlier op's result |
@@ -49,7 +49,8 @@ Claude Code starts the hub automatically. Nothing else to run when Figma is on t
 - **Building:** one `figma_batch` for create → layout → text → style. `set` covers opacity, sizing, constraints, min/max size, strokes, effects and text options; `style.apply` and `instance.props` accept names.
 - **Checking:** one `figma_screenshot` with `ids` after a group of edits, not one per edit.
 - When `figma_exec` must search, use `node.findAllWithCriteria({ types: ['TEXT'] })` on the smallest subtree instead of `findAll` with a callback, and `Promise.all` for independent `*Async` reads.
-- Long jobs (`html`, `audit`, `tokens.apply`) default to a 10-minute timeout. `TIMEOUT` means the hub stopped waiting, not that Figma stopped; check `figma_status` jobs before retrying.
+- Long jobs (`html`, `image`, `batch`, `audit`, `tokens.apply`) default to a 10-minute timeout. On a timeout, or when the user interrupts the call, the hub tells Figma to stop. Read the `TIMEOUT` message before retrying: `never started` or `nothing was left` → retry freely; `ops ran and stay applied` → continue from there with the listed ids; `still running` → send the identical call again (it waits for the first run and returns its result) or watch `figma_status` (`jobs`, then `late`).
+- In `figma_exec`, call `await ctx.checkpoint()` inside long loops. Without it the script cannot be stopped and blocks every later command until it ends.
 - After any visual change, verify with `figma_screenshot`. Crop or zoom to the changed node; a full-page shot hides edge-level defects.
 
 ## Design work in Figma
@@ -65,7 +66,7 @@ Recurring corrections from the user's design sessions (2026-11 ~ 12). Check thes
 
 ## Error codes
 
-`INVALID_INPUT` · `UNKNOWN_COMMAND` · `NOT_FOUND` · `PAGE_PROTECTED` · `PLUGIN_OFFLINE` (plugin not connected) · `TIMEOUT` · `EXEC_UNSUPPORTED` · `FONT_MISSING` (install the font in Figma or change family) · `UI_FAILED` (HTML layout or fetch failed) · `INTERNAL`.
+`INVALID_INPUT` · `UNKNOWN_COMMAND` · `NOT_FOUND` · `PAGE_PROTECTED` · `PLUGIN_OFFLINE` (plugin not connected) · `TIMEOUT` · `CANCELLED` (stopped at a checkpoint; normally reported inside a `TIMEOUT` message) · `EXEC_UNSUPPORTED` · `FONT_MISSING` (install the font in Figma or change family) · `UI_FAILED` (HTML layout or fetch failed) · `INTERNAL`.
 
 ## Several Claude sessions
 

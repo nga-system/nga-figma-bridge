@@ -20,7 +20,7 @@ Figma runs only one plugin at a time per file. Under DesignAgent, variables and 
 - `html`: renders an HTML page into Figma nodes. The layout is computed by the browser inside the plugin UI, so no headless browser is involved.
 - **Live behavior changes:** edit `handlers/*.js` and the hub pushes the file to the plugin. No need to reopen the plugin.
 - `exec`: runs any JS snippet in the plugin sandbox (an escape hatch).
-- Progress for long jobs: `figma_status` shows the running jobs and their done/total counts.
+- Progress for long jobs: `figma_status` shows the running jobs and their done/total counts. A job that times out or is interrupted stops in Figma too, and a stopped or failed `html` leaves no frame behind.
 
 ## Install
 
@@ -103,13 +103,16 @@ DesignAgent mapping:
 - Envelope: `mcp/src/protocol.ts` (single owner). `figma-plugin/core.js` repeats the same `ERROR_CODES`. The hub logs any mismatch at connect time.
 - Error codes:
   - `INVALID_INPUT`, `UNKNOWN_COMMAND`: CLI exit code 2.
-  - `PLUGIN_OFFLINE`, `TIMEOUT`: exit code 3.
+  - `PLUGIN_OFFLINE`, `TIMEOUT`, `CANCELLED`: exit code 3.
   - `PAGE_PROTECTED`: exit code 4.
   - `NOT_FOUND`: exit code 5.
   - `EXEC_UNSUPPORTED`: exit code 6.
   - `FONT_MISSING`: exit code 7.
   - `UI_FAILED`, `INTERNAL`: exit code 1.
-- `TIMEOUT` means the hub stopped waiting. The job may still be running in Figma, so check `status`.
+- `TIMEOUT` means the hub stopped waiting and sent `cancel` to the plugin. The message says whether the job never started, stopped, or is still running.
+  - A handler stops only at `await ctx.checkpoint(note)`; put one in every long loop. `note` tells the caller what the stop leaves behind.
+  - A job that cannot stop stays in `status` as `stopping`, then moves to `late`. An identical write call within 60 seconds of a late success gets that result once instead of running again.
+  - The same cancel is sent when a relaying session goes away. When the plugin loses the hub, it stops its jobs by itself.
 - The plugin runs one command at a time. A second command waits in the queue.
 
 ## Limits (v0.3)
@@ -125,7 +128,7 @@ DesignAgent mapping:
 
 ## Edit → apply
 
-- `bun test` runs the handler logic against a fake `figma` (no Figma needed).
+- `bun test` runs the handler logic against a fake `figma`, and the hub with the plugin core over a real WebSocket (no Figma needed).
 - After the first **연결**, the plugin reconnects by itself when it is reopened or reloaded, until you press **연결 해제**.
 - `bun build.ts` rebuilds `figma-plugin/code.js` and `mcp/server.js` (commit both; users run the bundle, no `node_modules`).
 - `handlers/*.js`: the hub watches the folder and pushes changes live (remote: `./deploy.sh`).
