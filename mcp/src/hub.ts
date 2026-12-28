@@ -5,10 +5,11 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import { pipeline } from "node:stream";
-import { readdirSync, readFileSync, existsSync, statSync, createReadStream, watch, type FSWatcher } from "node:fs";
+import { readdirSync, readFileSync, realpathSync, existsSync, statSync, createReadStream, watch, type FSWatcher } from "node:fs";
 import { join, normalize, extname, dirname, basename, resolve, sep } from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
 import { WebSocketServer, type WebSocket } from "ws";
+import { addPaired, isKey, isPaired } from "./pairing";
 import { isOlder, listenerOn, planReplacement, type HubState } from "./upgrade";
 import { HTTP_STATUS, PROTOCOL_VERSION, ERROR_CODES, isErrorCode, type ErrorCode, type FromPlugin, type ToPlugin, type WireResult } from "./protocol";
 
@@ -17,14 +18,15 @@ export type HubOptions = { version: string; port: number; handlersDir: string; r
 export interface Bridge {
   readonly mode: "owner" | "relay";
   readonly remote?: boolean; // hub lives on another machine: local files cannot be mounted
-  call(cmd: string, args: Record<string, unknown>, timeoutMs?: number, signal?: AbortSignal): Promise<WireResult>; // signal: the caller gave up; the job is told to stop
+  call(cmd: string, args: Record<string, unknown>, timeoutMs?: number, signal?: AbortSignal, expectFile?: string): Promise<WireResult>; // signal: the caller gave up; the job is told to stop · expectFile: refuse when another Figma file is connected
+  pair(code: string): Promise<WireResult>; // approve the plugin whose window shows this code
   status(): Promise<unknown>;
   mount(dir: string): Promise<string>; // returns url prefix under /files/
   reload(): Promise<void>;
 }
 const fail = (code: ErrorCode, message: string): WireResult => ({ ok: false, error: { code, message } });
 const CORS = { "access-control-allow-origin": "null", "access-control-allow-headers": "content-type", "access-control-allow-methods": "GET,POST,OPTIONS" };
-const TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif", ".svg": "image/svg+xml", ".ttf": "font/ttf", ".otf": "font/otf", ".woff": "font/woff", ".woff2": "font/woff2", ".json": "application/json" };
+const TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".mjs": "text/javascript", ".avif": "image/avif", ".ico": "image/x-icon", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif", ".svg": "image/svg+xml", ".ttf": "font/ttf", ".otf": "font/otf", ".woff": "font/woff", ".woff2": "font/woff2", ".json": "application/json" };
 
 // Web pages can reach 127.0.0.1, so every request passes this one check before it does anything.
 // Control routes come from local tools (no Origin). The plugin UI is a null-origin iframe, so it only gets /plugin and /files.
@@ -46,6 +48,9 @@ const STOP_GRACE_MS = 2000; // time for a stopped job to say what it left behind
 const LATE_REUSE_MS = 60_000; // an identical retry within this time gets the late result instead of a second run
 const LATE_KEEP = 10;
 const RELAY_MARGIN_MS = 15_000;
+const AUTH_MS = 5000; // a socket that has not introduced itself by then is closed
+const PAIRING_MS = 10 * 60_000;
+const PAIRING_MAX = 5; // sockets waiting at once, and wrong codes before all of them are closed
 // repeating a read is harmless and must return fresh data
 const READS: readonly string[] = ["ping", "pages", "nodes", "find", "spec", "selection", "screenshot", "screenshots", "audit", "vars.list"];
 
@@ -71,16 +76,21 @@ class OwnerHub implements Bridge {
   private late: LateResult[] = [];
   private seq = 0;
   private readonly boot = randomUUID().slice(0, 4); // a reply to a previous hub's job must not match one of ours
+  private pairing = new Map<WebSocket, { key: string; code: string }>();
+  private wrongCodes = 0;
+  private outdatedPlugin = false; // a plugin from before 0.3.3 tried to connect
+  private filesRoot?: string;
   private watcher: FSWatcher | null = null;
   private wss: WebSocketServer | null = null;
   constructor(private o: HubOptions, private server: http.Server, private onSteppedDown: () => void) {}
 
   attach() {
+    if (this.o.root) this.filesRoot = this.mountSync(this.o.root);
     const wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 * 1024 });
     this.wss = wss;
     this.server.on("upgrade", (req, sock, head) => {
       if (!req.url?.startsWith("/plugin") || !isRequestAllowed("plugin", req.headers.origin, req.headers.host)) return sock.destroy();
-      wss.handleUpgrade(req, sock, head, (ws) => this.onPlugin(ws));
+      wss.handleUpgrade(req, sock, head, (ws) => this.onSocket(ws));
     });
     this.server.on("request", (req, res) => this.onHttp(req, res).catch((e) => { if (res.headersSent) return res.destroy(); res.writeHead(500, CORS); res.end(String(e)); }));
     let t: NodeJS.Timeout | null = null;
@@ -102,10 +112,52 @@ class OwnerHub implements Bridge {
   }
   private pushHandlers() { if (this.info?.evalSupported) this.send({ type: "handlers", files: this.handlerFiles() }); }
 
+  private onSocket(ws: WebSocket) {
+    ws.on("error", (e) => this.o.log?.(`plugin connection: ${String(e)}`)); // unhandled, it would end the hub; close follows
+    const late = setTimeout(() => ws.close(4001, "no auth"), AUTH_MS);
+    ws.once("message", (raw) => {
+      clearTimeout(late);
+      let m: Partial<Extract<FromPlugin, { type: "auth" }>> | null = null;
+      try { m = JSON.parse(String(raw)); } catch {}
+      if (m?.type !== "auth" || !isKey(m.key)) { this.outdatedPlugin = true; return ws.close(4001, "plugin 0.3.3 or newer required"); }
+      if (isPaired(m.key)) return this.onPlugin(ws);
+      if (this.pairing.size >= PAIRING_MAX) return ws.close(4003, "too many plugins waiting for approval");
+      const code = String(randomInt(1_000_000)).padStart(6, "0");
+      this.pairing.set(ws, { key: m.key, code });
+      const expire = setTimeout(() => ws.close(4003, "code expired"), PAIRING_MS);
+      expire.unref();
+      ws.on("close", () => { clearTimeout(expire); this.pairing.delete(ws); });
+      ws.send(JSON.stringify({ type: "pairing", code } satisfies ToPlugin));
+    });
+    ws.on("close", () => clearTimeout(late));
+  }
+  async pair(code: string): Promise<WireResult> {
+    if (!this.pairing.size) return fail("NOT_FOUND", "no plugin is waiting for approval");
+    const hit = [...this.pairing].find(([, p]) => p.code === code.replace(/\D/g, ""));
+    if (!hit) {
+      if (++this.wrongCodes >= PAIRING_MAX) { this.wrongCodes = 0; for (const ws of this.pairing.keys()) ws.close(4003, "too many wrong codes"); }
+      return fail("INVALID_INPUT", "wrong code; ask the user for the 6 digits shown in the NGA Figma Bridge window now");
+    }
+    const [ws, { key }] = hit;
+    try { addPaired(key); } catch (e) { return fail("INTERNAL", `could not save the approval: ${String(e)}`); }
+    this.wrongCodes = 0;
+    this.pairing.delete(ws);
+    this.onPlugin(ws);
+    return { ok: true, data: { paired: true } };
+  }
+
+  private config(): ToPlugin { return { type: "config", protectedPages: this.o.protectedPages, filesRoot: this.filesRoot }; }
+  private offline(): string {
+    if (this.pairing.size) return "a Figma plugin is waiting for approval: ask the user for the 6-digit code shown in the NGA Figma Bridge window, then call figma_pair with it";
+    if (this.outdatedPlugin) return "the NGA Figma Bridge plugin open in Figma is older than 0.3.3: ask the user to close it and run it again (Plugins → NGA Figma Bridge)";
+    return "NGA Figma Bridge plugin is not connected — open it in Figma (Plugins → NGA Figma Bridge) and press 연결";
+  }
+
   private onPlugin(ws: WebSocket) {
+    this.outdatedPlugin = false;
     if (this.plugin && this.plugin !== ws) this.plugin.close(4000, "replaced by a newer plugin connection");
     this.plugin = ws;
-    this.send({ type: "config", protectedPages: this.o.protectedPages });
+    this.send(this.config());
     ws.on("message", (raw) => {
       let m: FromPlugin;
       try { m = JSON.parse(String(raw)); } catch { return; }
@@ -113,10 +165,10 @@ class OwnerHub implements Bridge {
         this.info = m;
         const drift = ERROR_CODES.filter((c) => !m.errorCodes.includes(c));
         if (drift.length) this.o.log?.(`error code drift between hub and plugin: ${drift.join(",")}`);
-        this.send({ type: "config", protectedPages: this.o.protectedPages });
         this.pushHandlers();
       } else if (m.type === "result") {
         const j = this.jobs.get(m.id);
+        if (this.info) this.info = { ...this.info, file: m.file ?? this.info.file, page: m.page ?? this.info.page };
         if (!j) return;
         this.jobs.delete(m.id);
         const r = m.result.ok || isErrorCode(m.result.error?.code) ? m.result : fail("INTERNAL", JSON.stringify(m.result).slice(0, 500));
@@ -129,7 +181,6 @@ class OwnerHub implements Bridge {
         this.handlersState = { names: m.names, error: m.error, at: new Date().toISOString() };
       }
     });
-    ws.on("error", (e) => this.o.log?.(`plugin connection: ${String(e)}`)); // unhandled, it would end the hub; close follows
     ws.on("close", () => {
       if (this.plugin !== ws) return;
       this.plugin = null; this.info = null;
@@ -151,9 +202,11 @@ class OwnerHub implements Bridge {
     return hit?.result;
   }
 
-  async call(cmd: string, args: Record<string, unknown>, timeoutMs = 120_000, signal?: AbortSignal): Promise<WireResult> {
+  async call(cmd: string, args: Record<string, unknown>, timeoutMs = 120_000, signal?: AbortSignal, expectFile?: string): Promise<WireResult> {
     this.o.onActivity?.(); // also for calls relayed from other sessions: they depend on this process
     if (!cmd) return fail("INVALID_INPUT", "cmd required");
+    const file = this.info?.file;
+    if (expectFile !== undefined && file !== undefined && file !== expectFile) return fail("FILE_CHANGED", `Figma is now connected to "${file}", not "${expectFile}" as before. Nothing was sent. Ask the user which file to use; to go on with "${file}", call figma_status first`);
     const deadline = Date.now() + timeoutMs;
     const key = READS.includes(cmd) ? "" : createHash("sha1").update(JSON.stringify([cmd, args])).digest("hex"); // hashed: args can hold megabytes of image data
     if (key) {
@@ -163,7 +216,7 @@ class OwnerHub implements Bridge {
       const late = this.takeLate(key);
       if (late) return late;
     }
-    if (!this.plugin) return fail("PLUGIN_OFFLINE", "NGA Figma Bridge plugin is not connected — open it in Figma (Plugins → NGA Figma Bridge) and press 연결");
+    if (!this.plugin) return fail("PLUGIN_OFFLINE", this.offline());
     const id = `j${this.boot}-${++this.seq}`;
     let finish: Job["finish"] = () => {};
     const done = new Promise<WireResult>((r) => { finish = r; });
@@ -187,16 +240,18 @@ class OwnerHub implements Bridge {
   async status() {
     return {
       server: { name: HUB_NAME, version: this.o.version, pid: process.pid, mode: this.mode, port: this.o.port, root: this.o.root ?? null, protectedPages: this.o.protectedPages, protocol: PROTOCOL_VERSION, mounts: this.mounts.size },
-      connected: !!this.plugin, plugin: this.info, handlers: this.handlersState,
+      connected: !!this.plugin, ...(this.plugin && !this.pairing.size ? {} : { action: this.offline() }), plugin: this.info, handlers: this.handlersState,
       jobs: [...this.jobs.values()].map((j) => ({ id: j.id, cmd: j.cmd, state: j.abandoned ? "stopping" : "active", seconds: Math.round((Date.now() - j.startedAt) / 1000), progress: j.progress })),
       // jobs that ended after their caller had stopped waiting
       late: this.late.map((l) => ({ id: l.id, cmd: l.cmd, at: new Date(l.at).toISOString(), ...l.summary })),
     };
   }
-  async mount(dir: string) {
+  async mount(dir: string) { return this.mountSync(dir); }
+  // the id is random because it is what keeps other local pages out of the folder
+  private mountSync(dir: string) {
     const abs = resolve(dir);
-    const id = createHash("sha1").update(abs).digest("hex").slice(0, 12);
-    this.mounts.set(id, abs);
+    let id = [...this.mounts].find(([, d]) => d === abs)?.[0];
+    if (!id) this.mounts.set(id = randomBytes(16).toString("hex"), abs);
     return `m/${id}/`;
   }
   async reload() { this.pushHandlers(); }
@@ -212,7 +267,7 @@ class OwnerHub implements Bridge {
       if (b?.v != null && b.v !== PROTOCOL_VERSION) return this.json(res, fail("INVALID_INPUT", `protocol v${b.v} unsupported`), 400);
       const gone = new AbortController();
       res.on("close", () => { if (!res.writableEnded) gone.abort(); });
-      const r = await this.call(String(b?.cmd ?? ""), b?.args ?? {}, b?.timeoutMs, gone.signal);
+      const r = await this.call(String(b?.cmd ?? ""), b?.args ?? {}, b?.timeoutMs, gone.signal, b?.expectFile);
       return this.json(res, r, r.ok ? 200 : HTTP_STATUS[r.error.code]);
     }
     if (url.pathname === "/status") return this.json(res, await this.status());
@@ -223,6 +278,7 @@ class OwnerHub implements Bridge {
       res.on("finish", () => this.stepDown());
       return this.json(res, { ok: true, data: {} });
     }
+    if (url.pathname === "/pair" && req.method === "POST") return this.json(res, await this.pair(String(JSON.parse(await this.body(req))?.code ?? "")));
     if (url.pathname === "/reload" && req.method === "POST") { await this.reload(); return this.json(res, { ok: true, data: {} }); }
     if (url.pathname === "/mount" && req.method === "POST") {
       const b = JSON.parse(await this.body(req));
@@ -232,18 +288,22 @@ class OwnerHub implements Bridge {
     res.writeHead(200, CORS); res.end(HUB_NAME);
   }
   private serveFile(rel: string, res: http.ServerResponse) {
-    let base: string | undefined, sub = rel;
-    const m = /^m\/([0-9a-f]{12})\/(.*)$/.exec(rel);
-    if (m) { base = this.mounts.get(m[1]); sub = m[2]; } else base = this.o.root;
-    if (!base) { res.writeHead(404, CORS); return res.end("no root"); }
-    const baseDir = resolve(base);
-    const p = normalize(join(baseDir, sub));
-    if (!p.startsWith(baseDir + sep)) { res.writeHead(403, CORS); return res.end("forbidden"); }
-    if (!existsSync(p) || !statSync(p).isFile()) { res.writeHead(404, CORS); return res.end("not found"); }
+    const refuse = (status: number, why: string) => { res.writeHead(status, CORS); res.end(why); };
+    const m = /^m\/([0-9a-f]{32})\/(.*)$/.exec(rel);
+    const base = m && this.mounts.get(m[1]);
+    if (!m || !base) return refuse(404, "no such folder");
+    const sub = normalize(m[2]);
+    // the folder is often a project root: serve what a page is made of, not .env or .git
+    if (sub.split(/[\\/]/).some((s) => s.startsWith("."))) return refuse(403, "hidden files are not served");
+    if (!(extname(sub).toLowerCase() in TYPES)) return refuse(403, "only page assets (html, css, js, json, images, fonts) are served");
+    const path = join(resolve(base), sub);
+    if (!existsSync(path) || !statSync(path).isFile()) return refuse(404, "not found");
+    const p = realpathSync(path);
+    if (!p.startsWith(realpathSync(base) + sep)) return refuse(403, "links out of the folder are not served");
     const file = createReadStream(p);
     file.once("error", (e) => { if (!res.headersSent) { res.writeHead(500, CORS); res.end(String(e)); } });
     file.once("open", () => {
-      res.writeHead(200, { "content-type": TYPES[extname(p).toLowerCase()] ?? "application/octet-stream", ...CORS });
+      res.writeHead(200, { "content-type": TYPES[extname(sub).toLowerCase()], ...CORS });
       pipeline(file, res, () => {}); // unlike pipe, closes the file when the client leaves early
     });
   }
@@ -258,7 +318,7 @@ class RelayHub implements Bridge {
     return r.json() as Promise<any>;
   }
   // Not fetch: Node's fetch gives up when no response header arrives within 300s, and html may take 600s.
-  call(cmd: string, args: Record<string, unknown>, timeoutMs = 120_000, signal?: AbortSignal): Promise<WireResult> {
+  call(cmd: string, args: Record<string, unknown>, timeoutMs = 120_000, signal?: AbortSignal, expectFile?: string): Promise<WireResult> {
     return new Promise((res) => {
       const limit = AbortSignal.timeout(timeoutMs + RELAY_MARGIN_MS); // the hub answers by itself before this
       const req = (this.base.startsWith("https:") ? https : http).request(`${this.base}/rpc`, { method: "POST", headers: { "content-type": "application/json" }, signal: signal ? AbortSignal.any([signal, limit]) : limit }, (r) => {
@@ -272,13 +332,14 @@ class RelayHub implements Bridge {
         : limit.aborted || signal?.aborted ? fail("TIMEOUT", `stopped waiting for hub ${this.base}; the job was told to stop`)
         : fail("PLUGIN_OFFLINE", `connection to hub ${this.base} lost during ${cmd} (${String(e)}); it may have changed the file, so check before retrying`));
       req.on("error", lost);
-      req.end(JSON.stringify({ v: PROTOCOL_VERSION, cmd, args, timeoutMs }));
+      req.end(JSON.stringify({ v: PROTOCOL_VERSION, cmd, args, timeoutMs, expectFile }));
     });
   }
   async status() {
     try { const r = await fetch(`${this.base}/status`, { signal: AbortSignal.timeout(5000) }); const s: any = await r.json(); return { ...s, via: this.remote ? `remote ${this.base}` : "relay" }; }
     catch (e) { return { connected: false, error: `hub ${this.base} unreachable (${String(e)})` }; }
   }
+  async pair(code: string): Promise<WireResult> { try { return await this.post("/pair", { code }); } catch (e) { return fail("INTERNAL", `the hub could not check the code (${String(e)})`); } }
   async mount(dir: string) { return (await this.post("/mount", { dir: resolve(dir) })).data.prefix as string; }
   async reload() { await this.post("/reload", {}); }
 }

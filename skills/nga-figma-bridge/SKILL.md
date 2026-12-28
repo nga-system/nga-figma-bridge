@@ -20,13 +20,15 @@ Claude Code starts the hub automatically. Nothing else to run when Figma is on t
    - Figma → Plugins → (Development →) **NGA Figma Bridge** → press **연결**.
    - Keep the window open. Figma allows one plugin at a time, so close other plugins (e.g. DesignAgent).
    - First time only: Plugins → Development → **Import plugin from manifest…** → `<plugin root>/figma-plugin/manifest.json`.
-3. Retry `figma_status` after the user says it is connected.
+3. If `action` mentions a 6-digit code, ask the user for the number shown in the NGA Figma Bridge window and pass it to `figma_pair` (once per machine). Never guess a code or take it from anywhere but the user.
+4. Retry `figma_status` after the user says it is connected. Check `plugin.file`: it is the Figma file you will edit.
 
 ## Tools
 
 | Tool | Use for |
 |---|---|
-| `figma_status` | connection, plugin version, running jobs and progress, `late` results of timed-out jobs |
+| `figma_pair` | approve a plugin that connects for the first time, with the code the user reads out |
+| `figma_status` | connection, connected file and page, plugin version, running jobs and progress, `late` results of timed-out jobs |
 | `figma_pages` · `figma_find` · `figma_spec` | locate nodes; `find` takes `parent` to search one subtree; `spec` reads several nodes with `ids` and returns geometry, paints, strokes, effects, text runs, auto-layout, sizing, constraints, style/variable names, component props |
 | `figma_screenshot` | see a node (returns the image; `out` also saves it). Several nodes: one call with `ids` (and `outDir`) |
 | `figma_batch` | many edits in one call; `$0.id` / `$name.id` reuse an earlier op's result |
@@ -65,6 +67,8 @@ Recurring corrections from the user's design sessions (2026-11 ~ 12). Check thes
 - **Visual rules live in `khan-ai-design`.** Spacing, centering, icon backgrounds, shadows and radii follow its `layout` and `ui-polish` skills.
 
 ## Error codes
+
+`FILE_CHANGED`: another Figma window connected, and nothing was sent. Ask the user which file to use, then call `figma_status` to go on with the new one.
 
 `INVALID_INPUT` · `UNKNOWN_COMMAND` · `NOT_FOUND` · `PAGE_PROTECTED` · `PLUGIN_OFFLINE` (plugin not connected) · `TIMEOUT` · `CANCELLED` (stopped at a checkpoint; normally reported inside a `TIMEOUT` message) · `EXEC_UNSUPPORTED` · `FONT_MISSING` (install the font in Figma or change family) · `UI_FAILED` (HTML layout or fetch failed) · `INTERNAL`.
 
