@@ -24715,15 +24715,17 @@ class StdioServerTransport {
 }
 
 // src/server.ts
-import { existsSync as existsSync2, mkdirSync, readFileSync as readFileSync2, statSync as statSync2, writeFileSync } from "node:fs";
-import { dirname as dirname2, join as join2, resolve as resolve2, isAbsolute } from "node:path";
+import { existsSync as existsSync3, mkdirSync, readFileSync as readFileSync2, statSync as statSync2, writeFileSync } from "node:fs";
+import { dirname as dirname3, join as join3, resolve as resolve2, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/hub.ts
 import http from "node:http";
 import https from "node:https";
-import { readdirSync, readFileSync, existsSync, statSync, createReadStream, watch } from "node:fs";
-import { join, normalize, extname, dirname, basename, resolve, sep } from "node:path";
+import net from "node:net";
+import { pipeline as pipeline2 } from "node:stream";
+import { readdirSync as readdirSync2, readFileSync, existsSync as existsSync2, statSync, createReadStream, watch } from "node:fs";
+import { join as join2, normalize, extname, dirname as dirname2, basename as basename2, resolve, sep as sep2 } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 
 // node_modules/ws/wrapper.mjs
@@ -24735,6 +24737,82 @@ var import_sender = __toESM(require_sender(), 1);
 var import_subprotocol = __toESM(require_subprotocol(), 1);
 var import_websocket = __toESM(require_websocket(), 1);
 var import_websocket_server = __toESM(require_websocket_server(), 1);
+
+// src/upgrade.ts
+import { execFile } from "node:child_process";
+import { existsSync, readdirSync, rmSync } from "node:fs";
+import { basename, dirname, join, sep } from "node:path";
+import { promisify } from "node:util";
+var execFileP = promisify(execFile);
+var SEMVER = /^\d+\.\d+\.\d+$/;
+var OUR_SERVER = /nga-figma-bridge\/(?:\d+\.\d+\.\d+\/)?mcp\/server\.js(?:\s+(.*))?$/;
+function isOlder(a, b) {
+  const x = a.split(".").map(Number), y = b.split(".").map(Number);
+  for (let i = 0;i < 3; i++)
+    if ((x[i] || 0) !== (y[i] || 0))
+      return (x[i] || 0) < (y[i] || 0);
+  return false;
+}
+function planReplacement(mine, hub, listener) {
+  const { version, pid } = hub.server;
+  if (version && !isOlder(version, mine))
+    return { how: "keep", why: "not older" };
+  if (hub.jobs?.length)
+    return { how: "keep", why: "it is running a job" };
+  const ours = listener && OUR_SERVER.exec(listener.command);
+  if (!listener || !ours)
+    return { how: "keep", why: "its process is not a local NGA hub" };
+  if (version)
+    return pid === listener.pid ? { how: "handoff", why: version } : { how: "keep", why: "its process is not a local NGA hub" };
+  if (ours[1]?.trim() === "serve")
+    return { how: "keep", why: "it was started by hand with serve; restart it" };
+  return { how: "terminate", why: "before 0.3.2" };
+}
+async function listenerOn(port) {
+  try {
+    const pid = Number((await execFileP("lsof", ["-nP", "-t", `-iTCP:${port}`, "-sTCP:LISTEN"])).stdout.trim().split(`
+`)[0]);
+    if (!pid)
+      return null;
+    return { pid, command: (await execFileP("ps", ["-ww", "-o", "command=", "-p", String(pid)])).stdout.trim() };
+  } catch {
+    return null;
+  }
+}
+var isAlive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM";
+  }
+};
+async function cleanOldVersions(root, log = () => {}) {
+  const mine = basename(root), home = dirname(root);
+  if (!SEMVER.test(mine) || !home.includes(`${sep}plugins${sep}cache${sep}`))
+    return [];
+  const old = readdirSync(home, { withFileTypes: true }).filter((d) => d.isDirectory() && SEMVER.test(d.name) && isOlder(d.name, mine)).map((d) => d.name);
+  if (!old.length)
+    return [];
+  const commands = (await execFileP("ps", ["-axww", "-o", "command="], { maxBuffer: 64 * 1024 * 1024 })).stdout;
+  const removed = [];
+  for (const name of old) {
+    const dir = join(home, name), marks = join(dir, ".in_use");
+    if (!existsSync(join(dir, ".orphaned_at")) || commands.includes(dir + sep))
+      continue;
+    if (existsSync(marks) && readdirSync(marks).some((p) => !/^\d+$/.test(p) || isAlive(Number(p))))
+      continue;
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      removed.push(name);
+    } catch (e) {
+      log(`could not delete old version ${name}: ${String(e)}`);
+    }
+  }
+  if (removed.length)
+    log(`deleted old versions: ${removed.join(", ")}`);
+  return removed;
+}
 
 // src/protocol.ts
 var PROTOCOL_VERSION = 1;
@@ -24802,6 +24880,7 @@ function waitFor(p, ms, signal) {
 class OwnerHub {
   o;
   server;
+  onSteppedDown;
   mode = "owner";
   plugin = null;
   info = null;
@@ -24811,36 +24890,50 @@ class OwnerHub {
   late = [];
   seq = 0;
   boot = randomUUID().slice(0, 4);
-  constructor(o, server) {
+  watcher = null;
+  wss = null;
+  constructor(o, server, onSteppedDown) {
     this.o = o;
     this.server = server;
+    this.onSteppedDown = onSteppedDown;
   }
   attach() {
     const wss = new import_websocket_server.default({ noServer: true, maxPayload: 256 * 1024 * 1024 });
+    this.wss = wss;
     this.server.on("upgrade", (req, sock, head) => {
       if (!req.url?.startsWith("/plugin") || !isRequestAllowed("plugin", req.headers.origin, req.headers.host))
         return sock.destroy();
       wss.handleUpgrade(req, sock, head, (ws) => this.onPlugin(ws));
     });
     this.server.on("request", (req, res) => this.onHttp(req, res).catch((e) => {
+      if (res.headersSent)
+        return res.destroy();
       res.writeHead(500, CORS);
       res.end(String(e));
     }));
     let t = null;
     try {
-      watch(this.o.handlersDir, () => {
+      this.watcher = watch(this.o.handlersDir, () => {
         if (t)
           clearTimeout(t);
         t = setTimeout(() => this.pushHandlers(), 200);
       });
     } catch {}
   }
+  stepDown() {
+    this.onSteppedDown();
+    this.watcher?.close();
+    this.server.close();
+    for (const ws of this.wss?.clients ?? [])
+      ws.terminate();
+    this.server.closeAllConnections();
+  }
   send(m) {
     if (this.plugin?.readyState === 1)
       this.plugin.send(JSON.stringify(m));
   }
   handlerFiles() {
-    return readdirSync(this.o.handlersDir).filter((f) => f.endsWith(".js")).sort().map((name) => ({ name, src: readFileSync(join(this.o.handlersDir, name), "utf8") }));
+    return readdirSync2(this.o.handlersDir).filter((f) => f.endsWith(".js")).sort().map((name) => ({ name, src: readFileSync(join2(this.o.handlersDir, name), "utf8") }));
   }
   pushHandlers() {
     if (this.info?.evalSupported)
@@ -24882,6 +24975,7 @@ class OwnerHub {
         this.handlersState = { names: m.names, error: m.error, at: new Date().toISOString() };
       }
     });
+    ws.on("error", (e) => this.o.log?.(`plugin connection: ${String(e)}`));
     ws.on("close", () => {
       if (this.plugin !== ws)
         return;
@@ -24893,20 +24987,27 @@ class OwnerHub {
     });
   }
   keepLate({ id, cmd, key }, result) {
-    if (key)
-      this.late = [...this.late, { id, cmd, key, at: Date.now(), result }].slice(-LATE_KEEP);
+    if (!key)
+      return;
+    const summary = result.ok ? { ok: true, result: JSON.stringify(result.data ?? null).slice(0, 300) } : { ok: false, error: result.error };
+    const entry = { id, cmd, key, at: Date.now(), summary, result: result.ok ? result : undefined };
+    this.late = [...this.late, entry].slice(-LATE_KEEP);
+    setTimeout(() => {
+      entry.result = undefined;
+    }, LATE_REUSE_MS).unref();
   }
   takeLate(key) {
-    const hit = this.late.find((l) => l.key === key && l.result.ok && Date.now() - l.at < LATE_REUSE_MS);
+    const hit = this.late.find((l) => l.key === key && l.result);
     if (hit)
       this.late = this.late.filter((l) => l !== hit);
     return hit?.result;
   }
   async call(cmd, args, timeoutMs = 120000, signal) {
+    this.o.onActivity?.();
     if (!cmd)
       return fail("INVALID_INPUT", "cmd required");
     const deadline = Date.now() + timeoutMs;
-    const key = READS.includes(cmd) ? "" : JSON.stringify([cmd, args]);
+    const key = READS.includes(cmd) ? "" : createHash("sha1").update(JSON.stringify([cmd, args])).digest("hex");
     if (key) {
       const earlier = [...this.jobs.values()].find((j) => j.abandoned && j.key === key);
       if (earlier && !await waitFor(earlier.done, timeoutMs, signal))
@@ -24944,12 +25045,12 @@ class OwnerHub {
   }
   async status() {
     return {
-      server: { name: HUB_NAME, mode: this.mode, port: this.o.port, root: this.o.root ?? null, protectedPages: this.o.protectedPages, protocol: PROTOCOL_VERSION, mounts: this.mounts.size },
+      server: { name: HUB_NAME, version: this.o.version, pid: process.pid, mode: this.mode, port: this.o.port, root: this.o.root ?? null, protectedPages: this.o.protectedPages, protocol: PROTOCOL_VERSION, mounts: this.mounts.size },
       connected: !!this.plugin,
       plugin: this.info,
       handlers: this.handlersState,
       jobs: [...this.jobs.values()].map((j) => ({ id: j.id, cmd: j.cmd, state: j.abandoned ? "stopping" : "active", seconds: Math.round((Date.now() - j.startedAt) / 1000), progress: j.progress })),
-      late: this.late.map((l) => ({ id: l.id, cmd: l.cmd, at: new Date(l.at).toISOString(), ok: l.result.ok, ...l.result.ok ? { result: JSON.stringify(l.result.data ?? null).slice(0, 300) } : { error: l.result.error } }))
+      late: this.late.map((l) => ({ id: l.id, cmd: l.cmd, at: new Date(l.at).toISOString(), ...l.summary }))
     };
   }
   async mount(dir) {
@@ -25000,6 +25101,15 @@ class OwnerHub {
     }
     if (url.pathname === "/status")
       return this.json(res, await this.status());
+    if (url.pathname === "/handoff" && req.method === "POST") {
+      const b = JSON.parse(await this.body(req));
+      if (!isOlder(this.o.version, String(b?.version ?? "")))
+        return this.json(res, fail("INVALID_INPUT", `hub ${this.o.version} only steps down for a newer version`), 400);
+      if (this.jobs.size)
+        return this.json(res, fail("INVALID_INPUT", "a job is running"), 409);
+      res.on("finish", () => this.stepDown());
+      return this.json(res, { ok: true, data: {} });
+    }
     if (url.pathname === "/reload" && req.method === "POST") {
       await this.reload();
       return this.json(res, { ok: true, data: {} });
@@ -25026,17 +25136,26 @@ class OwnerHub {
       return res.end("no root");
     }
     const baseDir = resolve(base);
-    const p = normalize(join(baseDir, sub));
-    if (!p.startsWith(baseDir + sep)) {
+    const p = normalize(join2(baseDir, sub));
+    if (!p.startsWith(baseDir + sep2)) {
       res.writeHead(403, CORS);
       return res.end("forbidden");
     }
-    if (!existsSync(p) || !statSync(p).isFile()) {
+    if (!existsSync2(p) || !statSync(p).isFile()) {
       res.writeHead(404, CORS);
       return res.end("not found");
     }
-    res.writeHead(200, { "content-type": TYPES[extname(p).toLowerCase()] ?? "application/octet-stream", ...CORS });
-    createReadStream(p).pipe(res);
+    const file = createReadStream(p);
+    file.once("error", (e) => {
+      if (!res.headersSent) {
+        res.writeHead(500, CORS);
+        res.end(String(e));
+      }
+    });
+    file.once("open", () => {
+      res.writeHead(200, { "content-type": TYPES[extname(p).toLowerCase()] ?? "application/octet-stream", ...CORS });
+      pipeline2(file, res, () => {});
+    });
   }
 }
 
@@ -25088,73 +25207,153 @@ class RelayHub {
     await this.post("/reload", {});
   }
 }
-async function isOurHub(port) {
+async function hubOn(port) {
   try {
     const r = await fetch(`http://127.0.0.1:${port}/status`, { signal: AbortSignal.timeout(1500) });
     const s = await r.json();
-    return s?.server?.name === HUB_NAME;
+    return s?.server?.name === HUB_NAME ? s : null;
   } catch {
-    return false;
+    return null;
   }
 }
+var RETRY_MS = 3000;
+var OWNER_GONE_MS = 300;
+var TAKE_PORT_MS = 2000;
 async function startBridge(o) {
   if (o.remote) {
     o.log?.(`hub remote → ${o.remote}`);
     const r = new RelayHub(o.remote.replace(/\/$/, ""), true);
     return { get: () => r };
   }
-  let current = new RelayHub(`http://127.0.0.1:${o.port}`);
-  const tryOwn = () => new Promise((res) => {
+  const relay = new RelayHub(`http://127.0.0.1:${o.port}`);
+  let current = relay;
+  const tryOwn = (opts = o) => new Promise((res) => {
     const server = http.createServer();
     server.once("error", () => res(false));
     server.listen(o.port, "127.0.0.1", () => {
-      const hub = new OwnerHub(o, server);
+      const hub = new OwnerHub(opts, server, () => {
+        current = relay;
+        o.log?.("a newer hub took over; relaying to it");
+        setTimeout(follow, OWNER_GONE_MS).unref();
+      });
       hub.attach();
       current = hub;
-      o.log?.(`hub owner on 127.0.0.1:${o.port}`);
+      o.log?.(`hub ${o.version} owner on 127.0.0.1:${o.port}`);
       res(true);
     });
   });
-  if (!await tryOwn()) {
-    if (!await isOurHub(o.port))
-      o.log?.(`port ${o.port} is used by another program; set NGA_PORT`);
+  let lastKept = "";
+  const replaceIfOlder = async (old) => {
+    if (old.server.version && !isOlder(old.server.version, o.version))
+      return false;
+    const listener = await listenerOn(o.port);
+    const plan = planReplacement(o.version, old, listener);
+    if (plan.how === "keep") {
+      if (plan.why !== lastKept)
+        o.log?.(`older hub kept for now: ${plan.why}`);
+      lastKept = plan.why;
+      return !!old.jobs?.length;
+    }
+    if (plan.how === "handoff") {
+      const r = await fetch(`http://127.0.0.1:${o.port}/handoff`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ version: o.version }), signal: AbortSignal.timeout(5000) });
+      await r.arrayBuffer();
+      if (!r.ok)
+        return true;
+    } else
+      process.kill(listener.pid, "SIGTERM");
+    o.log?.(`replacing older hub (${plan.why}, pid ${listener.pid})`);
+    const opts = { ...o, root: o.root ?? old.server.root ?? undefined, protectedPages: [...new Set([...o.protectedPages, ...old.server.protectedPages ?? []])] };
+    for (const end = Date.now() + TAKE_PORT_MS;Date.now() < end; await new Promise((r) => setImmediate(r)))
+      if (await tryOwn(opts))
+        return false;
+    return true;
+  };
+  const watchOwner = () => {
+    const s = net.connect(o.port, "127.0.0.1").unref();
+    s.on("error", () => {}).on("close", () => setTimeout(follow, OWNER_GONE_MS).unref()).resume();
+  };
+  async function follow() {
+    let again = true;
+    try {
+      const hub = await hubOn(o.port);
+      if (hub)
+        again = await replaceIfOlder(hub);
+      else
+        await tryOwn();
+    } catch (e) {
+      o.log?.(`hub check failed: ${String(e)}`);
+    }
+    if (current.mode === "owner")
+      return;
+    if (again)
+      setTimeout(follow, RETRY_MS).unref();
     else
-      o.log?.(`hub relay → 127.0.0.1:${o.port}`);
-    const timer = setInterval(async () => {
-      if (current.mode === "relay" && !await isOurHub(o.port) && await tryOwn())
-        clearInterval(timer);
-    }, 3000);
-    timer.unref();
+      watchOwner();
+  }
+  if (!await tryOwn()) {
+    await follow();
+    if (current.mode === "relay")
+      o.log?.(`port ${o.port} is taken; relaying to the hub there (if it is another program, set NGA_PORT)`);
   }
   return { get: () => current };
 }
-var fileForHtml = (file) => ({ dir: dirname(resolve(file)), name: basename(file) });
+var fileForHtml = (file) => ({ dir: dirname2(resolve(file)), name: basename2(file) });
 
 // src/server.ts
-var VERSION = "0.3.1";
-var HERE = dirname2(fileURLToPath(import.meta.url));
-var ROOT = [resolve2(HERE, ".."), resolve2(HERE, "../..")].find((d) => existsSync2(join2(d, "handlers"))) ?? resolve2(HERE, "..");
+var VERSION = "0.3.2";
+var HERE = dirname3(fileURLToPath(import.meta.url));
+var ROOT = [resolve2(HERE, ".."), resolve2(HERE, "../..")].find((d) => existsSync3(join3(d, "handlers"))) ?? resolve2(HERE, "..");
 var log = (m) => process.stderr.write(`[nga-figma-bridge] ${m}
 `);
+var IDLE_HOURS = 24;
+var BUSY_RECHECK_MS = 60000;
+var MAX_TIMER_MS = 2 ** 31 - 1;
+var idleHours = Number(process.env.NGA_IDLE_HOURS || IDLE_HOURS);
+var idleMs = Math.min((idleHours >= 0 ? idleHours : IDLE_HOURS) * 3600000, MAX_TIMER_MS);
+var idleTimer;
+var waitIdle = (ms) => {
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(exitIfIdle, ms);
+  idleTimer.unref();
+};
+var touch = () => {
+  if (idleMs && process.argv[2] !== "serve")
+    waitIdle(idleMs);
+};
+async function exitIfIdle() {
+  const { jobs } = await (await bridgeP).get().status();
+  if (jobs?.length)
+    return waitIdle(BUSY_RECHECK_MS);
+  log(`no figma_* call for ${idleMs / 3600000}h; exiting (to use it again: /mcp → Reconnect)`);
+  process.exit(0);
+}
 var bridgeP = startBridge({
+  version: VERSION,
   port: Number(process.env.NGA_PORT ?? 7777),
-  handlersDir: join2(ROOT, "handlers"),
+  handlersDir: join3(ROOT, "handlers"),
   root: process.env.NGA_ROOT,
   protectedPages: (process.env.NGA_PROTECTED ?? "").split(",").map((s) => s.trim()).filter(Boolean),
   remote: process.env.NGA_HUB,
+  onActivity: touch,
   log
 });
+bridgeP.then(() => cleanOldVersions(ROOT, log)).catch((e) => log(`cleanup skipped: ${String(e)}`));
 if (process.argv[2] === "serve") {
   await bridgeP;
-  log(`serving (handlers: ${join2(ROOT, "handlers")})`);
+  log(`serving (handlers: ${join3(ROOT, "handlers")})`);
 } else {
-  const bridge = (await bridgeP).get;
+  const { get } = await bridgeP;
+  const bridge = () => {
+    touch();
+    return get();
+  };
+  touch();
   const server = new McpServer({ name: "nga-figma-bridge", version: VERSION });
   const text = (v) => ({ content: [{ type: "text", text: typeof v === "string" ? v : JSON.stringify(v) }] });
   const reply = (r) => r.ok ? text(r.data) : { ...text({ error: r.error }), isError: true };
   const run = async ({ signal }, cmd, args, timeoutMs) => reply(await bridge().call(cmd, args, timeoutMs, signal));
   const loadPreset = (p) => {
-    const file = isAbsolute(p) || p.endsWith(".json") ? resolve2(p) : join2(ROOT, "presets", `${p}.json`);
+    const file = isAbsolute(p) || p.endsWith(".json") ? resolve2(p) : join3(ROOT, "presets", `${p}.json`);
     return JSON.parse(readFileSync2(file, "utf8"));
   };
   const shootMany = async ({ signal }, ids, args, outDir, timeoutMs) => {
@@ -25170,7 +25369,7 @@ if (process.argv[2] === "serve") {
         return s;
       const { base64, ...rest } = s;
       const jpg = rest.format === "JPG";
-      const path = outDir ? join2(resolve2(outDir), `${rest.id.replace(/[^\w-]+/g, "-")}.${jpg ? "jpg" : "png"}`) : undefined;
+      const path = outDir ? join3(resolve2(outDir), `${rest.id.replace(/[^\w-]+/g, "-")}.${jpg ? "jpg" : "png"}`) : undefined;
       if (path)
         writeFileSync(path, Buffer.from(base64, "base64"));
       images.push({ type: "image", data: base64, mimeType: jpg ? "image/jpeg" : "image/png" });
@@ -25229,11 +25428,11 @@ if (process.argv[2] === "serve") {
     const args = { ...a };
     if (file) {
       const { dir, name } = fileForHtml(file);
-      if (!existsSync2(join2(dir, name)))
+      if (!existsSync3(join3(dir, name)))
         return { ...text({ error: { code: "INVALID_INPUT", message: `file not found: ${file}` } }), isError: true };
       const b = bridge();
       if (b.remote)
-        args.html = readFileSync2(join2(dir, name), "utf8");
+        args.html = readFileSync2(join3(dir, name), "utf8");
       else
         args.url = `${await b.mount(dir)}${encodeURIComponent(name)}`;
     }
@@ -25257,7 +25456,7 @@ if (process.argv[2] === "serve") {
       timeoutMs: timeout
     }
   }, async ({ images, timeoutMs }, extra) => {
-    const missing = images.map((i) => resolve2(i.file)).filter((f) => !existsSync2(f) || !statSync2(f).isFile());
+    const missing = images.map((i) => resolve2(i.file)).filter((f) => !existsSync3(f) || !statSync2(f).isFile());
     if (missing.length)
       return reply({ ok: false, error: { code: "INVALID_INPUT", message: `file not found: ${missing.join(", ")}` } });
     const b = bridge();
@@ -25295,6 +25494,7 @@ if (process.argv[2] === "serve") {
     await bridge().reload();
     return text(await bridge().status());
   });
+  process.stdin.once("end", () => process.exit(0)).once("close", () => process.exit(0));
   await server.connect(new StdioServerTransport);
-  log(`mcp ready (${bridge().mode})`);
+  log(`mcp ready (${get().mode})`);
 }

@@ -36,6 +36,19 @@ Figma runs only one plugin at a time per file. Under DesignAgent, variables and 
 
 Several Claude sessions share one hub: the first owns port 7777, later ones relay to it, and a relay takes over when the owner exits.
 
+### Idle sessions
+
+A server exits after 24 hours without a `figma_*` call (`NGA_IDLE_HOURS`), so sessions left open for days do not keep a process each. The hub also counts calls relayed from other sessions, and never exits while a job runs. To use Figma again in that session: `/mcp` → nga-figma-bridge → **Reconnect**. The Claude session itself stays open.
+
+### Updating
+
+After a plugin update, restart one Claude Code session. From 0.3.2 the new server then:
+
+- **Replaces an older hub on the port**, so the plugin gets the new handlers. Other old sessions keep working through the new hub. A hub from before 0.3.2 cannot step down, so its process is ended and that one session loses the `figma_*` tools until it restarts. A hub that is running a job is replaced after the job ends. The new hub keeps the old one's `NGA_PROTECTED` pages.
+- **Deletes older versions from Claude Code's plugin cache** when Claude Code marked them as replaced and no live session or process uses them. The rest go at a later start.
+
+Not covered: hubs started with `serve` before 0.3.2, copies outside the plugin cache (for example one registered in Codex), and Windows for the hub replacement. The Figma plugin window itself updates when you close and reopen it.
+
 One-step install (Claude Code 2.1.275+):
 
 ```
@@ -53,7 +66,7 @@ One-step install (Claude Code 2.1.275+):
 - Use the CLI below over ssh, or
 - Tunnel (`ssh -N -L 7778:127.0.0.1:7777 <host>`) and start Claude Code with `NGA_HUB=http://127.0.0.1:7778`.
 
-Environment: `NGA_PORT` (7777; the Figma plugin connects to 7777) · `NGA_PROTECTED` (comma list of read-only page names, default none) · `NGA_ROOT` (static `/files` root) · `NGA_HUB` (use a remote hub).
+Environment: `NGA_PORT` (7777; the Figma plugin connects to 7777) · `NGA_PROTECTED` (comma list of read-only page names, default none) · `NGA_ROOT` (static `/files` root) · `NGA_HUB` (use a remote hub) · `NGA_IDLE_HOURS` (default 24, 0 = never; see below).
 
 ## CLI (remote setup)
 
@@ -122,7 +135,7 @@ DesignAgent mapping:
 - `html`:
   - Not converted: `::before`/`::after` pseudo-elements, CSS `transform`, `grid` (placed with absolute coordinates), and inset shadows.
   - A flex container becomes auto-layout when it has no margins and no per-child `align-self`. Otherwise its children get absolute coordinates.
-- The hub only accepts requests whose Host is `127.0.0.1` or `localhost`. Control routes (`/rpc`, `/status`, `/reload`, `/mount`) reject any request with an `Origin` header. `/plugin` and `/files` also allow `Origin: null`, which is the plugin UI.
+- The hub only accepts requests whose Host is `127.0.0.1` or `localhost`. Control routes (`/rpc`, `/status`, `/reload`, `/mount`, `/handoff`) reject any request with an `Origin` header. `/plugin` and `/files` also allow `Origin: null`, which is the plugin UI.
 - `exec` can bypass the protected-page guard. Use the dedicated commands for anything that touches the original.
 - `exec` refuses synchronous Figma APIs that `documentAccess: dynamic-page` forbids (`node.mainComponent`, `figma.getNodeById`, `figma.currentPage = …` and others). Use their `*Async` forms. Figma would otherwise show a "Plugin error" toast. Pass `lint:false` for a false positive.
 

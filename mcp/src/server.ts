@@ -1,7 +1,7 @@
 // NGA Figma Bridge — MCP stdio server (Claude Code launches it from .claude-plugin/plugin.json; no manual server needed).
 //   node mcp/server.js          MCP over stdio + hub on 127.0.0.1:7777 (relays if another session owns the port)
 //   node mcp/server.js serve    hub only (headless machine running Figma, reached through NGA_HUB / ssh -L)
-// env: NGA_PORT (7777) · NGA_PROTECTED (comma list of read-only page names, default none) · NGA_ROOT (static /files root) · NGA_HUB (remote hub URL)
+// env: NGA_PORT (7777) · NGA_PROTECTED (comma list of read-only page names, default none) · NGA_ROOT (static /files root) · NGA_HUB (remote hub URL) · NGA_IDLE_HOURS (24; exit after this long without a figma_* call, 0 = never)
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -9,28 +9,50 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { dirname, join, resolve, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startBridge, fileForHtml } from "./hub";
+import { cleanOldVersions } from "./upgrade";
 import type { WireResult } from "./protocol";
 
-const VERSION = "0.3.1";
+const VERSION = "0.3.2";
 const HERE = dirname(fileURLToPath(import.meta.url));
 // bundled: <root>/mcp/server.js · source: <root>/mcp/src/server.ts
 const ROOT = [resolve(HERE, ".."), resolve(HERE, "../..")].find((d) => existsSync(join(d, "handlers"))) ?? resolve(HERE, "..");
 const log = (m: string) => process.stderr.write(`[nga-figma-bridge] ${m}\n`);
 
+// Sessions left open for days each keep a server process. Claude Code does not start an exited stdio server
+// again by itself in an interactive session (/mcp → Reconnect), so the default outlasts a night.
+const IDLE_HOURS = 24, BUSY_RECHECK_MS = 60_000, MAX_TIMER_MS = 2 ** 31 - 1;
+const idleHours = Number(process.env.NGA_IDLE_HOURS || IDLE_HOURS);
+const idleMs = Math.min((idleHours >= 0 ? idleHours : IDLE_HOURS) * 3_600_000, MAX_TIMER_MS);
+let idleTimer: NodeJS.Timeout | undefined;
+const waitIdle = (ms: number) => { clearTimeout(idleTimer); idleTimer = setTimeout(exitIfIdle, ms); idleTimer.unref(); };
+const touch = () => { if (idleMs && process.argv[2] !== "serve") waitIdle(idleMs); };
+async function exitIfIdle() {
+  const { jobs } = (await (await bridgeP).get().status()) as { jobs?: unknown[] };
+  if (jobs?.length) return waitIdle(BUSY_RECHECK_MS);
+  log(`no figma_* call for ${idleMs / 3_600_000}h; exiting (to use it again: /mcp → Reconnect)`);
+  process.exit(0);
+}
+
 const bridgeP = startBridge({
+  version: VERSION,
   port: Number(process.env.NGA_PORT ?? 7777),
   handlersDir: join(ROOT, "handlers"),
   root: process.env.NGA_ROOT,
   protectedPages: (process.env.NGA_PROTECTED ?? "").split(",").map((s) => s.trim()).filter(Boolean),
   remote: process.env.NGA_HUB,
+  onActivity: touch,
   log,
 });
+
+void bridgeP.then(() => cleanOldVersions(ROOT, log)).catch((e) => log(`cleanup skipped: ${String(e)}`));
 
 if (process.argv[2] === "serve") {
   await bridgeP;
   log(`serving (handlers: ${join(ROOT, "handlers")})`);
 } else {
-  const bridge = (await bridgeP).get;
+  const { get } = await bridgeP;
+  const bridge = () => { touch(); return get(); }; // every tool call goes through here
+  touch();
   const server = new McpServer({ name: "nga-figma-bridge", version: VERSION });
   const text = (v: unknown) => ({ content: [{ type: "text" as const, text: typeof v === "string" ? v : JSON.stringify(v) }] });
   const reply = (r: WireResult) => (r.ok ? text(r.data) : { ...text({ error: r.error }), isError: true });
@@ -158,6 +180,8 @@ if (process.argv[2] === "serve") {
 
   server.registerTool("figma_reload_handlers", { description: "Push handlers/*.js to the plugin now (also happens automatically on file change)." }, async () => { await bridge().reload(); return text(await bridge().status()); });
 
+  // Claude Code closed the session, or died without a signal. Without this the hub would keep the port forever.
+  process.stdin.once("end", () => process.exit(0)).once("close", () => process.exit(0));
   await server.connect(new StdioServerTransport());
-  log(`mcp ready (${bridge().mode})`);
+  log(`mcp ready (${get().mode})`);
 }

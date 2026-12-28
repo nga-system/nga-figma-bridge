@@ -24,7 +24,7 @@ async function connectPlugin() {
 }
 beforeEach(async () => {
   ran = []; port++;
-  hub = (await startBridge({ port, handlersDir: join(ROOT, "handlers"), protectedPages: [] })).get();
+  hub = (await startBridge({ version: "9.0.0", port, handlersDir: join(ROOT, "handlers"), protectedPages: [] })).get();
   await connectPlugin();
   await hub.call("ping", {});
 });
@@ -67,7 +67,7 @@ test("a late success is listed and handed to one identical retry", async () => {
 });
 
 test("a relay session that gives up stops the job in the owner hub", async () => {
-  const relay = (await startBridge({ port, handlersDir: join(ROOT, "handlers"), protectedPages: [] })).get();
+  const relay = (await startBridge({ version: "9.0.0", port, handlersDir: join(ROOT, "handlers"), protectedPages: [] })).get();
   expect(relay.mode).toBe("relay");
   expect(await relay.call("slow", { ms: 1, tag: "a" })).toEqual({ ok: true, data: { id: "a" } });
   const stop = new AbortController();
